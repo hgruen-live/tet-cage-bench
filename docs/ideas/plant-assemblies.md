@@ -52,6 +52,13 @@ transforms inside it, drawn in raster and traced in the path tracer. Target: a d
    INSTANCE_CUSTOM.rgb (the bend direction in the shoot's space), which the leaf shader leans the normal toward.
 3. **Far LODs**: the far mesh's leaves as parts too (its LOD 0 twin leaves are most of the 1,445 MB), with parts
    merging into the base at coarse LODs (as Nanite's root clusters): measure, then build.
+   Measured 14 Dec (deer wood, 2 variants a species): the glade beech far mesh is bark 116-120 MB (3.4 M triangles at
+   LOD 0, the twigs) and leaves 147-155 MB; glade oak 83-117 and 62-91 MB. Far meshes are drawn as MultiMesh records
+   (field cells), so their parts wait for step 4.
+   The near mesh after shoots: glade beech bark 108 MB of ~120 (2.86 M vertices), of which the shoots' own twig tubes
+   (one 3-sided tube a shoot, ~170 k shoots) are some 70%; leaves as parts 8 MB. Next lever: the twig tube in the
+   prototype as a bark surface of the part (band-mean radius; the bark shader reads the tree's foot from
+   assembly_origin as the leaf shader does; the tube's lichen, char and silt UV2 and LOD drop carried over).
 4. **Parts through a MultiMesh** (a near cell's trees, a bamboo grove's culms: one MultiMesh of parent records).
    Agreed 14 Dec: built on PR 441 (GPU-driven plants) after it merges, its owner reviewing, no node-per-plant path.
    A MultiMesh whose mesh has parts draws each part once per parent record (transform parent x part, custom from the
