@@ -8,12 +8,11 @@
     (dict "key" "macos" "label" "macOS" "arch" "universal, raster only" "re" `-macos-[0-9a-f]{8}\.zip$` "dre" `-macos-double-`)
   ))
   (dict "h" "For your project" "rows" (slice
-    (dict "key" "templates" "label" "Export templates" "arch" "Windows and Linux" "re" `export-templates-[0-9a-f]{8}\.tpz$` "dre" `export-templates-double-`)
-    (dict "key" "templates-web" "label" "Web export templates" "arch" "raster only" "re" `export-templates-web-[0-9a-f]{8}\.tpz$` "dre" `export-templates-web-double-` "opt" true)
+    (dict "key" "templates" "label" "Export templates" "arch" "Windows, Linux, Web, Android, macOS and iOS" "re" `export-templates-[0-9a-f]{8}\.tpz$` "dre" `export-templates-double-`)
     (dict "key" "gdextension" "label" "GDExtension API" "arch" "for C++ and Rust" "re" `gdextension-api-[0-9a-f]{8}\.zip$` "dre" `gdextension-api-double-`)
   ))
 -}}
-{{- define "partials/dl-size" -}}{{ with .size }}{{ if ge . 1048576 }}{{ lang.FormatNumber 0 (div (float .) 1048576) }} MB{{ else }}{{ lang.FormatNumber 0 (div (float .) 1024) }} KB{{ end }}{{ end }}{{- end -}}
+{{- define "partials/dl-size" -}}{{ with .size }}{{ if ge . 1073741824 }}{{ lang.FormatNumber 2 (div (float .) 1073741824) }} GB{{ else if ge . 1048576 }}{{ lang.FormatNumber 0 (div (float .) 1048576) }} MB{{ else }}{{ lang.FormatNumber 0 (div (float .) 1024) }} KB{{ end }}{{ end }}{{- end -}}
 <div class="dl" data-pagefind-ignore>
 {{- range $groups }}
   <p class="dl-h">{{ .h }}</p>
