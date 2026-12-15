@@ -26,7 +26,9 @@
 #                       --no-memory skips it
 #   tests    (~10 min)  the bench test suites that guard engine modules: docs/bench/vegetation --test on lavapipe (its
 #                       queries, streaming, LOD and draw blocks need a renderer) and docs/bench/grass --test headless;
-#                       fails on a non-zero exit, a FAIL result line, a missing result line or a crash (--no-tests skips it)
+#                       fails on a non-zero exit, a FAIL result line, a missing result line or a crash (--no-tests skips it);
+#                       fails at once when the binary has no PhysX module (build with physx_sdk) and stops a launch at
+#                       the first script parse/load error instead of idling to the timeout
 #   lifetime (seconds)  any launch above that printed "RD lifetime:" (a GPU resource freed while frames in flight use it)
 #   --projects "DIR|ARGS ..."  bench projects for the shader pass (ARGS after the project's "--", | for spaces)
 #   --quick  static + clang only (the pre-commit hook)
@@ -53,7 +55,7 @@ while [ $# -gt 0 ]; do
 		--godot) GODOT=$2; shift ;;
 		--projects) PROJECTS=$2; shift ;;
 		--out) OUT=$2; shift ;;
-		-h|--help) sed -n "3,38p" "$0"; exit 0 ;;
+		-h|--help) sed -n "3,40p" "$0"; exit 0 ;;
 		*) echo "precheck: unknown option $1"; exit 2 ;;
 	esac
 	shift
@@ -248,25 +250,46 @@ fi
 # Each suite prints one "<NAME>_RESULT PASS|FAIL" line and exits non-zero on a failed check.
 if [ $QUICK = 0 ] && [ $TESTS = 1 ] && [ -x "$GODOT" ]; then
 	CRASH='Program crashed|Segmentation fault|Aborted|double free|SCRIPT ERROR'
+	# A script that fails to parse leaves the main scene without its script and Godot idles until the timeout, so
+	# the launch is watched and stopped at the first parse or load error.
+	SCRIPT_FAIL='Parse Error|Failed to load script|Failed parse script|Could not find type|Could not find base class'
+	run_watched() { # limit_s log cmd...  (timeout puts the command in its own process group and passes a TERM to all of it)
+		local limit=$1 log=$2; shift 2
+		timeout -k 10 "$limit" "$@" >"$log" 2>&1 & local pid=$!
+		while kill -0 $pid 2>/dev/null; do
+			if grep -qE "$SCRIPT_FAIL" "$log"; then kill -TERM $pid; wait $pid 2>/dev/null; return 125; fi
+			sleep 2
+		done
+		wait $pid
+	}
+	# The benches use PhysX nodes (PhysXRiver3D and friends): a binary built without physx_sdk cannot parse them.
+	probe="$OUT/.class_probe.gd"
+	printf 'extends SceneTree\nfunc _init():\n\tprint("HAS_PHYSX ", ClassDB.class_exists("PhysXRiver3D"))\n\tquit()\n' >"$probe"
+	HAS_PHYSX=$(timeout 120 "$GODOT" --headless --script "$probe" 2>/dev/null | grep -m1 '^HAS_PHYSX' | cut -d' ' -f2)
 	run_suite() { # name tag project needs_renderer
 		local name=$1 tag=$2 proj=$3 gpu=$4 rc log="$OUT/test_$1.log"
 		[ -f "$proj/project.godot" ] || { result SKIP "tests $name (no $proj on this tree)"; return; }
 		if [ "$gpu" = 1 ] && [ -z "${ICD:-}" ]; then result SKIP "tests $name (no lavapipe)"; return; fi
+		if [ "$HAS_PHYSX" != true ]; then
+			result FAIL "tests $name ($GODOT has no PhysX module: build with physx_sdk=..., modules/godot_physx/misc/build_physx.py)"
+			return
+		fi
 		echo "== tests: $name"
 		bench_snapshot "$proj"
 		if [ "$gpu" = 1 ]; then
-			VK_ICD_FILENAMES=$ICD timeout 2400 xvfb-run -a "$GODOT" --path "$proj" -- --test >"$log" 2>&1
+			run_watched 2400 "$log" env VK_ICD_FILENAMES="$ICD" xvfb-run -a "$GODOT" --path "$proj" -- --test
 		else
-			timeout 1800 "$GODOT" --headless --path "$proj" -- --test >"$log" 2>&1
+			run_watched 1800 "$log" "$GODOT" --headless --path "$proj" -- --test
 		fi
 		rc=$?
 		bench_restore "$proj"
 		local line crash
 		line=$(grep -m1 "^${tag}_RESULT" "$log")
-		crash=$(grep -E "$CRASH" "$log" | sort | uniq -c | sort -rn | head -6)
+		crash=$(grep -E "$CRASH|$SCRIPT_FAIL" "$log" | sort | uniq -c | sort -rn | head -6)
 		if [ $rc -ne 0 ] || [ -z "$line" ] || [ "${line#*_RESULT }" != PASS ] || [ -n "$crash" ]; then
 			grep -E 'FAIL' "$log" | head -20; echo "$crash"
-			result FAIL "tests $name (rc=$rc, ${line:-no ${tag}_RESULT line}; see $log)"
+			local why="rc=$rc"; [ $rc = 125 ] && why="stopped at a script parse/load error"; [ $rc = 124 ] && why="timed out"
+			result FAIL "tests $name ($why, ${line:-no ${tag}_RESULT line}; see $log)"
 		else
 			result PASS "tests $name ($(grep -cE 'PASS' "$log") checks passed)"
 		fi
