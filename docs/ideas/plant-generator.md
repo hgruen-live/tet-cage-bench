@@ -541,6 +541,9 @@ replaced:
 - No weather map: the hand-set gust (0.45 and 0.2 of the wind on fixed wavelengths) is now four waves from the Kaimal
   spectrum at turbulence intensity 0.3.
 
+Grass blades (16 Dec, Paulo's pick): wheat's law too, 0.00087 U^2 with the wind at the blade's top (was alfalfa's 0.0021
+at two thirds of the height), as the blade's frequency is wheat's.
+
 No field measurement of shrub or bamboo culm sway was found (searched 15 Dec); those keep the class law and beam
 physics, as the table says.
 

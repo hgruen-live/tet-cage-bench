@@ -1697,20 +1697,23 @@ void grass_blade_pose(vec3 base_w, mat3 to_local, vec4 custom, float time, bool 
 	// At rest (IN_RT_REST: the path tracer's rest pose past its animated radius) no wind and no trampling; every
 	// effect the world's maps hold on the blade below still lays it down.
 	if (shape && !IN_RT_REST) {
-		// Wind at two thirds of the blade, in the blade's frame.
+		// Wind at the blade's top, in the blade's frame: the measurements below are against the wind at the canopy top.
 		// A blade's own frequency: measured 2.5 Hz (2 to 3) for a 0.68 m wheat canopy (Py, de Langre and Moulia 2006, JFM
 		// 568, Table 1), going as the height to the -1/2 across plants (de Langre 2019, J. Exp. Bot. 70:3521).
 		float omega0 = 6.2832 * clamp(2.5 * sqrt(0.68 / max(h, 0.05)), 1.0, 4.0);
-		vec3 wind_l = wind_given ? wind_lift.xyz : to_local * grass_wind(base_w, max(h * 0.66, 0.05), time, omega0, rnd);
+		vec3 wind_l = wind_given ? wind_lift.xyz : to_local * grass_wind(base_w, max(h, 0.05), time, omega0, rnd);
 		vec2 wl = wind_l.xz;
 		float ws = length(wl);
 		// How far the blade bends: drag goes as the wind squared, so the tip's offset (a share of the height) does too.
 		// Measured on a 0.69 m canopy (Dupont et al. 2010, JFM 652, Table 2, LES checked against Py et al. 2006's field
 		// motion): the tip's standard deviation along the wind is 0.0232 of the height at 2.9 m/s at the canopy top, where
 		// the wind's own is 0.65 of its mean. With offset k U^2 that standard deviation is 2 k U (0.65 U), so k = 0.0021
-		// per (m/s)^2; across the wind it is half (0.0082 vs 0.0160 m). wind_response scales it (0.12, the default, is the
+		// per (m/s)^2 for that canopy, alfalfa; across the wind it is half (0.0082 vs 0.0160 m). The blade is wheat's
+		// (its frequency above): the same canopy drag (Cd 0.2, LAI 3 for both, Dupont et al. 2010, Table 1) on wheat's
+		// measured stem stiffness, 0.41 N/m against alfalfa's 0.17 (Py et al. 2006, Table 1), gives k = 0.0021 x 0.17 /
+		// 0.41 = 0.00087 (Paulo 16 Dec, as PlantGenerator's grasses). wind_response scales it (0.12, the default, is the
 		// measured canopy). No flutter on top: the gusts through the blade's oscillator are its motion.
-		float bend = 0.0021 * (wind_response / 0.12) * ws * ws;
+		float bend = 0.00087 * (wind_response / 0.12) * ws * ws;
 		off += (ws > 1e-4 ? wl / ws : vec2(0.0)) * min(bend, 1.3);
 		// Trampled: the trample field's bend replaces the wind, laying the blade down along it.
 		if (trample_rect.z > 0.0) {
@@ -1974,7 +1977,7 @@ void instance_state() {
 		vec2 hay_lay;
 		grass_blade_stand(base_w, to_local, rnd, h, w, graze, crop, hay, cut, hay_shift, hay_lift, hay_lay, fairy, fairy_dead);
 		float omega0 = 6.2832 * clamp(2.5 * sqrt(0.68 / max(h, 0.05)), 1.0, 4.0);
-		STATE_0 = vec4(to_local * grass_wind(base_w, max(h * 0.66, 0.05), TIME, omega0, rnd), grass_terracette_lift(base_w));
+		STATE_0 = vec4(to_local * grass_wind(base_w, max(h, 0.05), TIME, omega0, rnd), grass_terracette_lift(base_w));
 #endif
 	}
 }
@@ -6311,7 +6314,7 @@ Vector3 GrassField3D::get_terracette_at(const Vector3 &p_global_position, const 
 // Bend bounds (docs/ideas/tetrahedral-cages.md), as PlantGenerator::get_bend_bounds for the plants: how far the blade
 // shader can move a blade from its rest shape, so a cage is sized for this sward. The blade keeps its length and turns
 // its tip by min(|off|, 1.45) (Jahrmann and Wimmer 2017's length-preserving bend); off is the rest lean plus the wind's
-// 0.0021 (wind_response / 0.12) U^2, capped at 1.3 (Dupont et al. 2010 fit, the shader's comment). Any point of a
+// 0.00087 (wind_response / 0.12) U^2, capped at 1.3 (Dupont et al. 2010 fit, the shader's comment). Any point of a
 // blade of height h moves at most h times the change of its tip's angle, and the wind may blow against the lean, so
 // the change is at most the lean plus the wind's turn. An arching leaf (blade_arch) rides on the same turn: its arc
 // turns by the lean's change, so it moves no further.
@@ -6321,7 +6324,7 @@ Dictionary GrassField3D::get_bend_bounds(float p_wind_speed) const {
 	const float rest = MAX(lean, 0.0f);
 	float angle = 1.45f;
 	if (p_wind_speed > 0.0f) {
-		angle = MIN(rest + MIN(0.0021f * (wind_response / 0.12f) * p_wind_speed * p_wind_speed, 1.3f), 1.45f);
+		angle = MIN(rest + MIN(0.00087f * (wind_response / 0.12f) * p_wind_speed * p_wind_speed, 1.3f), 1.45f);
 	}
 	const float turn = MIN(angle + rest, float(Math::PI));
 	Dictionary out;
