@@ -1,3 +1,9 @@
+# Tet Cage Bench credits
+
+Based on Berlenga by Paulo Canilho, https://berlenga.dev
+
+This experimental branch replaces the upstream marks with an independent tetrahedron icon. The original notices follow.
+
 # Notice
 
 Berlenga

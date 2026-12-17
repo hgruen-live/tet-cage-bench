@@ -1,4 +1,12 @@
-# <picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/berlenga-lockup-light-text.svg"><img src="docs/media/berlenga-lockup-dark-text.svg" height="48" alt="Berlenga"></picture>
+# Tet Cage Bench
+
+An independent renderer experiment. Based on Berlenga by Paulo Canilho, https://berlenga.dev
+
+[Renderer modes, matched animation benchmark and measurements](docs/bench/tet-cages/README.md)
+
+The upstream project description and download links below refer to the original project.
+
+## Upstream README
 
 [![Release](https://github.com/pcanilho/berlenga/actions/workflows/release.yml/badge.svg)](https://github.com/pcanilho/berlenga/actions/workflows/release.yml) [![CodeQL](https://github.com/pcanilho/berlenga/actions/workflows/codeql.yml/badge.svg)](https://github.com/pcanilho/berlenga/actions/workflows/codeql.yml) [![Latest release](https://img.shields.io/github/v/release/pcanilho/berlenga?label=latest)](https://github.com/pcanilho/berlenga/releases/latest)
 
