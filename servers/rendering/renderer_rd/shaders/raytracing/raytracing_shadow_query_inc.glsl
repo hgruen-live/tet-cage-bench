@@ -28,7 +28,7 @@
 vec2 ray_query_uv(uint geometry_idx, uint primitive_id, vec2 candidate_bary, MaterialData mat) {
 	vec3 bary = vec3(1.0 - candidate_bary.x - candidate_bary.y, candidate_bary.x, candidate_bary.y);
 
-	GeometryData geom = geometries[geometry_idx];
+	GeometryData geom = rt_geometry(geometry_idx);
 	uint i0, i1, i2;
 	get_triangle_indices_ex(geom, primitive_id, i0, i1, i2);
 	return fetch_uv(geom, i0, i1, i2, bary) * mat.uv1_scale.xy + mat.uv1_offset.xy;
@@ -93,7 +93,7 @@ vec3 ray_query_shadow_transmittance(vec3 origin, vec3 direction, float t_min, fl
 					}
 				}
 				transmittance *= rt_material_shadow_transmittance(mat, surface.rgb, surface.a, layers, trans, back);
-				bool front = rayQueryGetIntersectionFrontFaceEXT(shadow_rq, false) != ((geometries[geometry_idx].flags & FLAG_FACING_INVERTED) != 0u);
+				bool front = rayQueryGetIntersectionFrontFaceEXT(shadow_rq, false) != ((rt_geometry(geometry_idx).flags & FLAG_FACING_INVERTED) != 0u);
 				if (trans && (mat_flags & RT_MAT_FLAG_VOLUME) != 0u && RT_SHADOW_QUERY_REFRACTION && !front) {
 					// Leaving a medium: absorbed from the origin on (Beer-Lambert), as the any-hit shader does.
 					transmittance *= rt_medium_transmittance(rt_material_medium(mat), rayQueryGetIntersectionTEXT(shadow_rq, false));

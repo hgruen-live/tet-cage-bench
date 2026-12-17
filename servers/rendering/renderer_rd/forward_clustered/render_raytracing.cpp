@@ -4401,6 +4401,7 @@ void RenderRaytracing::_update_cage_table() {
 				}
 			}
 		}
+		template_count = rows.size();
 		template_upload = rows.size() * sizeof(RT_GeometryData);
 		_rt_update_or_grow_storage(row_templates, template_capacity, rows.ptr(), template_upload, "RT cage row templates");
 	}
@@ -4615,7 +4616,8 @@ bool RenderRaytracing::_write_cage_transforms(RTViewportState *p_state) {
 		float lod_tolerance;
 		float camera[3];
 		uint32_t row_offset;
-	} push = { jobs, float(RT_CAGE_GROWTH), cage_lod_mode, cage_lod_tolerance, { float(cage_lod_camera.x), float(cage_lod_camera.y), float(cage_lod_camera.z) }, row_offset + (tail_rows ? uint32_t(geometry_data.size()) : 0u) };
+		uint32_t pages, templates, unused[2];
+	} push = { jobs, float(RT_CAGE_GROWTH), cage_lod_mode, cage_lod_tolerance, { float(cage_lod_camera.x), float(cage_lod_camera.y), float(cage_lod_camera.z) }, row_offset + (tail_rows ? uint32_t(geometry_data.size()) : 0u), indirect_rows ? page_count : 0u, template_count, {} };
 	const uint32_t groups_x = MIN(jobs, 65535u);
 	RD::ComputeListID list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, cage_shader.pipeline);
@@ -10566,7 +10568,7 @@ void RTTlasBuilder::_push_cage_instances(const RenderRaytracing::RTCageSurface &
 		const RTTriangleFacing facing = rt_triangle_facing(p_key.cull_mode, p_raster_mirror, mirrored, preserve_front_facing);
 		const uint32_t geometry_flags = facing.geometry_flags | _self_shadowing_flag(p_key.tlas_mask);
 		const bool shared = p_instance_data != nullptr && p_motion_index < 0;
-		uint32_t entry_base = rt.gpu_rows ? rt.tail_rows : rt.geometry_data.size();
+		uint32_t entry_base = rt.indirect_rows ? rt.page_count : (rt.gpu_rows ? rt.tail_rows : rt.geometry_data.size());
 		bool push_entries = true;
 		if (shared) {
 			const RenderRaytracing::CageEntryKey key = { p_surf, mirrored };
@@ -10596,6 +10598,7 @@ void RTTlasBuilder::_push_cage_instances(const RenderRaytracing::RTCageSurface &
 			rt.row_groups.push_back(group);
 			group_id = rt.row_groups.size();
 			rt.tail_rows += group.count;
+			rt.page_count += (group.count + 63u) / 64u;
 		} else if (push_entries) {
 			// Every level's entries: the cage pass picks the level per copy.
 			uint32_t level = 0;
@@ -10992,8 +10995,10 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	LocalVector<RID> cage_blas;
 	RENDER_TIMESTAMP("RT Cage Builds");
 	_build_requested_cages(cage_blas);
-	static const bool enabled = OS::get_singleton()->get_environment("BERLENGA_GPU_ROWS") == "1";
-	gpu_rows = enabled;
+	static const String mode = OS::get_singleton()->get_environment("BERLENGA_GPU_ROWS");
+	indirect_rows = mode == "2";
+	gpu_rows = indirect_rows || mode == "1";
+	page_count = 0;
 	tail_rows = template_upload = 0;
 	row_groups.clear();
 	_update_cage_table();
@@ -11022,7 +11027,14 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	builder.add_multimesh_surfaces();
 	cpu_t[3] = cpu_stats_interval > 0 ? OS::get_singleton()->get_ticks_usec() : 0;
 	_persistent_finish(state);
-	geometry_row_count += tail_rows;
+	// Tagged custom indices have 17 page bits and 6 local tet bits.
+	if (indirect_rows && tail_rows) {
+		ERR_FAIL_COND_V(geometry_row_count + page_count > (1u << 17), nullptr);
+		geometry_row_count += page_count + template_count;
+	} else {
+		geometry_row_count += tail_rows;
+	}
+	ERR_FAIL_COND_V(geometry_row_count > (1u << 23), nullptr);
 	builder.finish();
 	RENDER_TIMESTAMP("RT Cage Transforms");
 	if (!_write_cage_transforms(state)) {

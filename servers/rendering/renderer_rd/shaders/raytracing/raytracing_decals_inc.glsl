@@ -196,7 +196,7 @@ void rt_decal_debug_overlap(uint p_total) {
 bool rt_decals_process(HitData p_h, inout MaterialResult r_m) {
 #ifdef RT_DEBUG_ENABLED
 	if (int(get_rt_param(RT_PARAM_VIS_MODE)) == RT_VIS_DECAL_OVERLAP) {
-		RTDecalStack stack = rt_decal_gather(p_h.hit_pos, p_h.geometry_normal, geometries[p_h.geometry_idx].layers);
+		RTDecalStack stack = rt_decal_gather(p_h.hit_pos, p_h.geometry_normal, geometries[rt_page_index(p_h.geometry_idx)].layers);
 		rt_decal_debug_overlap(stack.total);
 		return true;
 	}
@@ -204,7 +204,7 @@ bool rt_decals_process(HitData p_h, inout MaterialResult r_m) {
 	if (!rt_decals_enabled_for_path(payload.packed_bounces_flags)) {
 		return false;
 	}
-	RTDecalStack stack = rt_decal_gather(p_h.hit_pos, p_h.geometry_normal, geometries[p_h.geometry_idx].layers);
+	RTDecalStack stack = rt_decal_gather(p_h.hit_pos, p_h.geometry_normal, geometries[rt_page_index(p_h.geometry_idx)].layers);
 	for (uint i = stack.count; i > 0u; i--) {
 		rt_decal_apply(stack.index[i - 1u], stack.fade[i - 1u], p_h.hit_pos, r_m);
 	}

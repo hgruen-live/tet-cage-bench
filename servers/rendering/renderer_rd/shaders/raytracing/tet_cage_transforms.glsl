@@ -88,7 +88,8 @@ layout(push_constant, std430) uniform Params {
 	int lod_mode; // -2: errors are measured for the CPU's next pick.
 	float lod_tolerance; // Allowed error per metre of distance.
 	vec3 camera; // Trace space.
-	uint row_offset; // Persistent instance rows before this frame's: added to every custom index.
+	uint row_offset;
+	uint pages, template_count, unused0, unused1; // Persistent instance rows before this frame's: added to every custom index.
 }
 params;
 
@@ -149,13 +150,31 @@ void main() {
 		return;
 	}
 	// One owner per shared range. Copy all LODs, regardless of this owner's selected level.
+	// Copy each distinct template once into the shader-visible tail.
+	if (params.pages != 0u) {
+		for (uint i = j * 64u + lid; i < params.template_count * 10u; i += params.job_count * 64u) {
+			dst_rows[(params.row_offset + params.pages) * 10u + i] = src_rows[i];
+		}
+	}
 	if (job.pad != 0u) {
 		uint base = (job.pad - 1u) * 3u;
 		uvec4 a = descriptors[base];
 		uvec4 b = descriptors[base + 1u];
 		uvec2 mat = descriptors[base + 2u].xy;
 		uint first = levels[job.level_first].x;
-		for (uint t = lid; t < a.x; t += 64u) {
+		if (params.pages != 0u) {
+			// A page stores the first template index plus group overrides in GeometryData slots.
+			for (uint page = lid; page * 64u < a.x; page += 64u) {
+				uint dst = params.row_offset + job.entry_base + page;
+				dst_rows[dst * 10u] = uvec4(params.row_offset + params.pages + first + page * 64u, 0u, 0u, 0u);
+				dst_rows[dst * 10u + 4u] = uvec4(0u, a.y, 0u, 0u);
+				dst_rows[dst * 10u + 6u] = uvec4(0u, 0u, 0u, a.z);
+				dst_rows[dst * 10u + 7u] = uvec4(a.w, 0u, 0u, 0u);
+				dst_rows[dst * 10u + 8u] = uvec4(b.xyz, 0u);
+				dst_rows[dst * 10u + 9u] = uvec4(mat, 0u, 0u);
+				dst_motion[dst] = b.w;
+			}
+		} else for (uint t = lid; t < a.x; t += 64u) {
 			uint dst = params.row_offset + job.entry_base + t;
 			for (uint k = 0u; k < 10u; k++) {
 				uvec4 v = src_rows[(first + t) * 10u + k];
@@ -189,7 +208,7 @@ void main() {
 			records.words[w + r * 4u + 2u] = floatBitsToUint(t_rows[r].z);
 			records.words[w + r * 4u + 3u] = floatBitsToUint(t_rows[r].w);
 		}
-		records.words[w + 12u] = (job.mask_word & 0xFF000000u) | ((job.entry_base + lv.z + t + params.row_offset) & 0x00FFFFFFu);
+		records.words[w + 12u] = (job.mask_word & 0xFF000000u) | (params.pages != 0u ? (0x800000u | (((params.row_offset + job.entry_base) << 6u) + lv.z + t)) : ((job.entry_base + lv.z + t + params.row_offset) & 0x00FFFFFFu));
 		records.words[w + 13u] = job.sbt_flags_word;
 		uvec2 address = blas.addresses[tet];
 		records.words[w + 14u] = address.x;

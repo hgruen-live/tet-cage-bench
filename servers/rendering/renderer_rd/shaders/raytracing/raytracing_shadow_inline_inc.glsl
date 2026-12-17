@@ -84,7 +84,7 @@ bool rt_inline_shadow_transmittance(vec3 p_origin, vec3 p_direction, float p_t_m
 		float scissor_threshold = 0.5;
 		bool albedo_opacity = false;
 		if (sbt_record != 0u && alpha_scissor && !transparent) {
-			const uint shadow_opacity = materials[geometries[geometry_idx].material_index & RT_MATERIAL_INDEX_MASK].shadow_opacity;
+			const uint shadow_opacity = materials[geometries[rt_page_index(geometry_idx)].material_index & RT_MATERIAL_INDEX_MASK].shadow_opacity;
 			albedo_opacity = (shadow_opacity & RT_MAT_SHADOW_OPACITY_ALBEDO) != 0u;
 			scissor_threshold = albedo_opacity ? unpackHalf2x16(shadow_opacity).x : 0.5;
 		}
@@ -131,7 +131,7 @@ bool rt_inline_shadow_transmittance(vec3 p_origin, vec3 p_direction, float p_t_m
 		}
 
 		// Hit group 0 (and an rt_opacity_albedo custom shader): StandardMaterial3D alpha, as the any-hit evaluates it.
-		const GeometryData geom = geometries[geometry_idx];
+		const GeometryData geom = rt_geometry(geometry_idx);
 		const MaterialData mat = rt_entry_material(geometry_idx);
 		const vec2 candidate_bary = RT_RQ_BARYCENTRICS(rq, false);
 		const vec3 bary = vec3(1.0 - candidate_bary.x - candidate_bary.y, candidate_bary.x, candidate_bary.y);

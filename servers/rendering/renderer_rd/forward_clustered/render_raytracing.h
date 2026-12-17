@@ -2043,7 +2043,8 @@ private:
 	};
 	static_assert(sizeof(RowGroup) == 48);
 	LocalVector<RowGroup> row_groups;
-	bool gpu_rows = false;
+	bool gpu_rows = false, indirect_rows = false;
+	uint32_t page_count = 0, template_count = 0;
 	uint32_t tail_rows = 0, template_upload = 0;
 	RID row_templates, row_descriptors, dummy_geometry, dummy_motion;
 	uint32_t template_capacity = 0, descriptor_capacity = 0;

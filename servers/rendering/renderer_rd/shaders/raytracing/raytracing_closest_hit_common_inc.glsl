@@ -142,7 +142,7 @@ void rt_streaming_report(uint p_geometry_idx) {
 	if (rt_cone_width <= 0.0) {
 		return;
 	}
-	const uint table_index = geometries[p_geometry_idx].material_index & RT_MATERIAL_INDEX_MASK;
+	const uint table_index = geometries[rt_page_index(p_geometry_idx)].material_index & RT_MATERIAL_INDEX_MASK;
 	if (table_index >= uint(rt_streaming_index.data.length())) {
 		return;
 	}
@@ -183,7 +183,7 @@ void rt_streaming_report(uint p_geometry_idx) {
 HitData compute_hit_data() {
 	HitData h;
 	h.geometry_idx = RT_HIT_GEOMETRY_IDX;
-	GeometryData geom = geometries[h.geometry_idx];
+	GeometryData geom = rt_geometry(h.geometry_idx);
 
 	// Custom hit groups may reference vertex color in their fragment code, so
 	// pull all attributes; default HGs can skip color for perf.
@@ -330,7 +330,7 @@ vec3 rt_prev_triangle_object_pos(GeometryData geom, uint p_primitive_id, vec2 p_
 
 // Previous model matrix: compact motion entry if the instance moved, current transform otherwise.
 vec3 rt_prev_world_pos(uint p_geometry_idx, vec3 p_prev_obj_pos, mat4 p_object_to_world) {
-	int mi = motion_indices[p_geometry_idx];
+	int mi = motion_indices[rt_page_index(p_geometry_idx)];
 	mat4 prev_model = (mi >= 0) ? decode_prev_object_to_world(mi) : p_object_to_world;
 	return (prev_model * vec4(p_prev_obj_pos, 1.0)).xyz;
 }
@@ -338,10 +338,10 @@ vec3 rt_prev_world_pos(uint p_geometry_idx, vec3 p_prev_obj_pos, mat4 p_object_t
 // Previous-frame world position of the current closest-hit point.
 vec3 rt_hit_prev_world_pos(vec3 hit_pos) {
 	uint geom_idx = RT_HIT_GEOMETRY_IDX;
-	GeometryData geom = geometries[geom_idx];
+	GeometryData geom = rt_geometry(geom_idx);
 	// A still, undeformed instance was where it is now: exact, and no world-to-object round trip
 	// (lavapipe's gl_WorldToObjectEXT is centimetres off on some instances, breaking motion vectors).
-	if (motion_indices[geom_idx] < 0 && (geom.flags & (FLAG_PROCEDURAL | FLAG_DEFORMED)) == 0u) {
+	if (motion_indices[rt_page_index(geom_idx)] < 0 && (geom.flags & (FLAG_PROCEDURAL | FLAG_DEFORMED)) == 0u) {
 		return hit_pos;
 	}
 	vec3 prev_obj_pos = (mat4(gl_WorldToObjectEXT) * vec4(hit_pos, 1.0)).xyz;
@@ -486,7 +486,7 @@ MaterialProperties material_properties_from_result(HitData h, MaterialResult m, 
 
 // Shadow-caster groups p_geometry_idx receives shadows from: only SELF_SHADOWING receivers keep the SELF_SHADOWING group.
 uint rt_receiver_shadow_mask(uint p_geometry_idx) {
-	if ((geometries[p_geometry_idx].flags & FLAG_SELF_SHADOWING) != 0u) {
+	if ((rt_geometry(p_geometry_idx).flags & FLAG_SELF_SHADOWING) != 0u) {
 		return ~rt_tiny_bit() & 0xFFu;
 	}
 	return ~(rt_self_shadow_bit() | rt_tiny_bit()) & 0xFFu;
@@ -755,7 +755,7 @@ void debug_visualize(int vis_mode, MaterialDebugInputs dbg, float alpha) {
 	} else if (vis_mode == RT_VIS_DIRECTIONAL_SHADOW_BLOCKER) {
 		ps.radiance = debug_directional_shadow_blocker(dbg.geometry_normal, rt_receiver_shadow_mask(RT_HIT_GEOMETRY_IDX));
 	} else if (vis_mode == RT_VIS_DYNAMIC_GEOMETRY) {
-		vec3 color = debug_dynamic_geometry(geometries[RT_HIT_GEOMETRY_IDX].debug_state, dbg.albedo, dbg.NdotV);
+		vec3 color = debug_dynamic_geometry(rt_geometry(RT_HIT_GEOMETRY_IDX).debug_state, dbg.albedo, dbg.NdotV);
 		if ((ps.packed_bounces_flags & PEEL_RAY_FLAG) != 0u) {
 			debug_dynamic_geometry_peel(ps, color, alpha);
 			return;
@@ -912,7 +912,7 @@ uint rt_emissive_entry_of(uint p_geometry_idx) {
 	if (p_geometry_idx >= rt_light_grid[b + 1u]) {
 		return 0u;
 	}
-	return rt_light_grid[b + RT_EMISSIVE_HEADER + n * RT_EMISSIVE_ENTRY_UINTS + p_geometry_idx];
+	return rt_light_grid[b + RT_EMISSIVE_HEADER + n * RT_EMISSIVE_ENTRY_UINTS + rt_page_index(p_geometry_idx)];
 }
 
 uint rt_emissive_entry_base(uint p_entry) {
@@ -1109,7 +1109,7 @@ vec3 lights_emissive_sample(vec3 p_origin, vec3 N, vec3 V, MaterialProperties ma
 	uint entry = lo;
 	uint base = rt_emissive_entry_base(entry);
 	uint geometry_idx = rt_light_grid[base + 12u];
-	GeometryData geom = geometries[geometry_idx];
+	GeometryData geom = rt_geometry(geometry_idx);
 	uint triangles = geom.primitive_count;
 	if (triangles == 0u) {
 		return vec3(0.0);
@@ -1264,7 +1264,7 @@ float rt_emissive_hit_weight(uint p_geometry_idx, uint p_prim, vec3 p_from, vec3
 	if (e == 0u) {
 		return 1.0;
 	}
-	GeometryData geom = geometries[p_geometry_idx];
+	GeometryData geom = rt_geometry(p_geometry_idx);
 	vec3 p0, p1, p2;
 	uint i0, i1, i2;
 	rt_emissive_triangle(rt_emissive_entry_base(e - 1u), geom, p_prim, p0, p1, p2, i0, i1, i2);
@@ -1281,7 +1281,7 @@ float rt_emissive_hit_weight(uint p_geometry_idx, uint p_prim, vec3 p_from, vec3
 // it and blending those by the barycentrics. Points already above every tangent plane do not move.
 vec3 rt_terminator_shadow_point(HitData h) {
 #ifdef ENABLE_INTERSECTION_SHADERS
-	if ((geometries[h.geometry_idx].flags & FLAG_PROCEDURAL) != 0u) {
+	if ((rt_geometry(h.geometry_idx).flags & FLAG_PROCEDURAL) != 0u) {
 		return h.hit_pos;
 	}
 #endif
@@ -1290,7 +1290,7 @@ vec3 rt_terminator_shadow_point(HitData h) {
 		return h.hit_pos;
 	}
 #endif
-	GeometryData geom = geometries[h.geometry_idx];
+	GeometryData geom = rt_geometry(h.geometry_idx);
 	if (geom.normal_byte_offset == OFFSET_NONE || geom.vertex_address == 0ul) {
 		return h.hit_pos;
 	}
@@ -1347,7 +1347,7 @@ vec3 shade_local_surface(HitData h, MaterialResult m, vec3 N, vec3 V, bool p_is_
 	uint light_count = uint(get_rt_param(RT_PARAM_LIGHT_COUNT));
 	vec3 hit_pos_offset = offset_ray_origin(rt_terminator_shadow_point(h), h.geometry_normal, gl_HitTEXT);
 	rt_set_shadow_origins(hit_pos_offset, offset_ray_origin(h.hit_pos, -h.geometry_normal, gl_HitTEXT), h.geometry_normal);
-	uint layers = geometries[h.geometry_idx].layers;
+	uint layers = geometries[rt_page_index(h.geometry_idx)].layers;
 	uint shadow_mask = rt_receiver_shadow_mask(h.geometry_idx);
 #ifdef RT_SHADOW_DEFER_NEE
 	uint light_req = 0xFFFFFFFFu; // the lights' queued shadow ray (the hit's first, 0), if they queued one (rt_shadow_select_sky())
@@ -1447,7 +1447,7 @@ bool sample_subsurface_entry(HitData h, MaterialResult m, MaterialProperties mat
 // without evaluating the material.
 void rt_sss_probe_hit() {
 	uint geometry_idx = RT_HIT_GEOMETRY_IDX;
-	GeometryData geom = geometries[geometry_idx];
+	GeometryData geom = rt_geometry(geometry_idx);
 	mat3 model_rotation = mat3(gl_ObjectToWorldEXT);
 	mat3 normal_matrix = mat3(normalize(model_rotation[0]), normalize(model_rotation[1]), normalize(model_rotation[2]));
 	vec3 n;
@@ -1689,7 +1689,7 @@ bool dlss_rr_curved_mirrors() {
 // cylinder's strip) keeps the curvature across it instead of averaging in the zero along it, as a per-edge mean
 // (NVIDIA's 964ff0ecba) does. vec2(0) for flat or normal-less meshes and procedural hits. Closest hits only.
 vec2 rt_hit_curvature(HitData h) {
-	GeometryData geom = geometries[h.geometry_idx];
+	GeometryData geom = rt_geometry(h.geometry_idx);
 	if (geom.normal_byte_offset == OFFSET_NONE || geom.vertex_address == 0ul
 #ifdef ENABLE_INTERSECTION_SHADERS
 			|| (geom.flags & FLAG_PROCEDURAL) != 0u
@@ -1801,7 +1801,7 @@ vec2 dlss_rr_specular_motion_vector(vec3 p_hit_pos, vec3 p_prev_hit_pos, vec3 p_
 	float spec_t = rayQueryGetIntersectionTEXT(spec_rq, true);
 	vec3 reflected_pos = spec_origin + spec_dir * spec_t;
 	uint reflected_geom_idx = RT_RQ_GEOMETRY_IDX(spec_rq, true);
-	vec3 reflected_obj_pos = rt_prev_triangle_object_pos(geometries[reflected_geom_idx],
+	vec3 reflected_obj_pos = rt_prev_triangle_object_pos(rt_geometry(reflected_geom_idx),
 			uint(RT_RQ_PRIMITIVE(spec_rq, true)),
 			RT_RQ_BARYCENTRICS(spec_rq, true),
 			(mat4(rayQueryGetIntersectionWorldToObjectEXT(spec_rq, true)) * vec4(reflected_pos, 1.0)).xyz);

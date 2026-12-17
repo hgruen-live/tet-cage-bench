@@ -2552,8 +2552,8 @@ void main() {
 					exit_normal = outward;
 					weight = color;
 				} else {
-					layers = geometries[exit_geometry].layers;
-					if ((geometries[exit_geometry].flags & FLAG_SELF_SHADOWING) != 0u) {
+					layers = geometries[rt_page_index(exit_geometry)].layers;
+					if ((rt_geometry(exit_geometry).flags & FLAG_SELF_SHADOWING) != 0u) {
 						shadow_mask = 0xFFu;
 					}
 					exit_t = max(exit_t, distance(hit_pos, exit_pos));
@@ -4694,7 +4694,7 @@ void main() {
 #else
 	// HG0: StandardMaterial3D evaluation.
 	MaterialData mat = rt_entry_material(h.geometry_idx);
-	MaterialUV muv = material_uv_from_world(mat, geometries[h.geometry_idx], h.uv, h.hit_pos, h.geometry_normal);
+	MaterialUV muv = material_uv_from_world(mat, rt_geometry(h.geometry_idx), h.uv, h.hit_pos, h.geometry_normal);
 
 	// Triplanar mapping derives its own tangent frame from the blend normal.
 	if (muv.triplanar) {
@@ -5463,7 +5463,7 @@ void main() {
 				if (!rt_material_wetness_canopy(mat)) {
 					vec3 sr_air = vec3(0.0);
 					float sr_run = wetness.y;
-					uint sr_iuo = geometries[h.geometry_idx].instance_uniforms_ofs;
+					uint sr_iuo = geometries[rt_page_index(h.geometry_idx)].instance_uniforms_ofs;
 					if (rt_material_wetness_moving(mat) && sr_iuo != 0xFFFFFFFFu) {
 						sr_air = -global_shader_uniforms.data[sr_iuo + 13u].xyz;
 						sr_run *= 1.0 - clamp(global_shader_uniforms.data[sr_iuo + 14u].x, 0.0, 1.0);
@@ -5522,7 +5522,7 @@ void main() {
 			vec3 rg_n = h.geometry_normal;
 			vec3 rg_air = vec3(0.0);
 			float rg_wipe = 0.0;
-			uint rg_iuo = geometries[h.geometry_idx].instance_uniforms_ofs;
+			uint rg_iuo = geometries[rt_page_index(h.geometry_idx)].instance_uniforms_ofs;
 			if (rt_material_wetness_moving(mat) && rg_iuo != 0xFFFFFFFFu) {
 				rg_air = -global_shader_uniforms.data[rg_iuo + 13u].xyz;
 				rg_wipe = clamp(global_shader_uniforms.data[rg_iuo + 14u].x, 0.0, 1.0);
@@ -5842,7 +5842,7 @@ void main() {
 		// A moving body's own snow (BaseMaterial3D snow_on_body, SnowBodies): instance uniform slot 12 holds depth
 		// (m), albedo, melt water and 1 + density / 1000, as the raster shader reads it.
 		if (rt_material_snow_on_body(mat)) {
-			uint sbo = geometries[h.geometry_idx].instance_uniforms_ofs;
+			uint sbo = geometries[rt_page_index(h.geometry_idx)].instance_uniforms_ofs;
 			vec4 sb = sbo != 0xFFFFFFFFu ? global_shader_uniforms.data[sbo + 12u] : vec4(0.0);
 			if (sb.w > 0.5) {
 				snow_cover = snow_p.x * tanh(max(sb.x, 0.0) / (0.025 * max((sb.w - 1.0) * 10.0, 0.5)));
@@ -5897,8 +5897,8 @@ void main() {
 
 	// Mud on a vehicle's body (BaseMaterial3D Mud, docs/ideas/mud.md, stage 3b): the same lines as the raster shader,
 	// from the same instance uniforms (BaseMaterial3D::get_mud_functions_code(), slots 0-11).
-	if (rt_material_mud(mat) && geometries[h.geometry_idx].instance_uniforms_ofs != 0xFFFFFFFFu) {
-		uint vmo = geometries[h.geometry_idx].instance_uniforms_ofs;
+	if (rt_material_mud(mat) && geometries[rt_page_index(h.geometry_idx)].instance_uniforms_ofs != 0xFFFFFFFFu) {
+		uint vmo = geometries[rt_page_index(h.geometry_idx)].instance_uniforms_ofs;
 		float vmfp;
 		if (rt_hit_bounces(payload.packed_bounces_flags) == 0u) {
 			vec3 cam = vec3(scene_data_block.data.inv_view_matrix[0].w, scene_data_block.data.inv_view_matrix[1].w,
@@ -6178,7 +6178,7 @@ void main() {
 	_rt_material_address = rt_mat.uniform_address;
 
 	// Per-primitive AABB bounds (available when expose_aabb_bounds is enabled).
-	GeometryData rt_geom = geometries[rt_geometry_idx];
+	GeometryData rt_geom = rt_geometry(rt_geometry_idx);
 	vec3 m_AABB_MIN = vec3(0.0);
 	vec3 m_AABB_MAX = vec3(0.0);
 	if (rt_geom.vertex_address != 0ul) {

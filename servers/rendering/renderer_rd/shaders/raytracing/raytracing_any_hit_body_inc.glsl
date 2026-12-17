@@ -32,7 +32,7 @@
 	if (!transparent && !alpha_scissor && !transmissive_shadow) {
 		return; // Ordinary opaque shadow candidate: accept immediately.
 	}
-	GeometryData geom = geometries[geometry_idx];
+	GeometryData geom = rt_geometry(geometry_idx);
 	MaterialData mat = rt_entry_material(geometry_idx);
 	// A custom shader that bounds a medium (TRANSMISSION and IOR) and cuts its outline with ALPHA_SCISSOR (water's
 	// shoreline): decided once its fragment has run (below), where it passes the light through its medium as an

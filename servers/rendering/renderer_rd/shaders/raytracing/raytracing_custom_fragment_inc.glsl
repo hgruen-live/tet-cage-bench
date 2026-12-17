@@ -23,7 +23,7 @@ mat4 rt_view_matrix = transpose(mat4(scene_data_block.data.view_matrix[0],
 		scene_data_block.data.view_matrix[2],
 		vec4(0.0, 0.0, 0.0, 1.0)));
 
-GeometryData rt_geom = geometries[rt_geometry_idx];
+GeometryData rt_geom = rt_geometry(rt_geometry_idx);
 uint rt_instance_record = instance_record(rt_geom, uint(RT_HIT_PRIMITIVE_ID));
 if ((rt_geom.flags & FLAG_CAGE_RECORD) != 0u) {
 	Uint32Buffer rt_cage_table = Uint32Buffer((uint64_t(rt_cage_records.y) << 32ul | uint64_t(rt_cage_records.x)) + uint64_t(uint(RT_INSTANCE_ID) - rt_cage_records.z) * 4ul);
