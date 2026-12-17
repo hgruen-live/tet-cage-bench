@@ -2,7 +2,21 @@
 
 An independent renderer experiment. Based on Berlenga by Paulo Canilho, https://berlenga.dev
 
-[Renderer modes, matched animation benchmark and measurements](docs/bench/tet-cages/README.md)
+## Benchmark highlights
+
+**Tet cages cut median frame time by about 30% (72 → 50 ms)** in the matched meadow benchmark. We changed how we animated only the vegetation 10–15 m from the camera. Nearby plants kept full mesh animation and distant plants stayed frozen. The result held in both run orders.
+
+| Experiment | What changed | Measured benefit |
+|---|---|---|
+| [Middle-distance animation](docs/bench/tet-cages/matched-first.json) | Refit 45.9 million triangles instead of 78.0 million | **41% fewer triangles** to refit and **6.0–7.3 GiB less** peak device memory across [both runs](docs/bench/tet-cages/matched-reverse.json) |
+| [CPU vs. GPU metadata generation](docs/bench/tet-cages/cpu-vs-gpu.csv) | Generate 2.16 million cage entries on the GPU from shared templates | Median frame time fell **149.2 → 70.7 ms**. Geometry and motion uploads fell **342.5 → 5.1 MiB/frame** |
+| [GPU expansion vs. shader lookup](docs/bench/tet-cages/summary.csv) | Resolve geometry at hit time instead of expanding every entry | Geometry and motion buffer capacity fell **368.3 → 15.4 MiB**. No consistent additional frame-time gain |
+
+These are separate experiments. Only the first compares cages with full mesh animation. The other two keep cages enabled. Animation coverage matched in the first test, but deformation quality and exact image equivalence still need validation.
+
+Tested on an RTX 5090 Laptop GPU with Vulkan Release, a 96 m meadow, 640 × 360 resolution and 120 timed frames per run.
+
+[Renderer modes, methodology, limitations and full results](docs/bench/tet-cages/README.md)
 
 The upstream project description and download links below refer to the original project.
 
