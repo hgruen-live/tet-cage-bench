@@ -4339,6 +4339,7 @@ void RenderRaytracing::_update_cage_table() {
 	if (cage_table_version == cage_version && cage_table_relocation == relocation) {
 		return;
 	}
+	const bool refresh_rows = gpu_rows && cage_table_version != cage_version;
 	cage_table_version = cage_version;
 	cage_table_relocation = relocation;
 	cage_table_corners.clear();
@@ -4388,6 +4389,20 @@ void RenderRaytracing::_update_cage_table() {
 			cage_table_blas.push_back(words[14]);
 			cage_table_blas.push_back(words[15]);
 		}
+	}
+	if (refresh_rows) {
+		LocalVector<RT_GeometryData> rows;
+		for (const KeyValue<uint32_t, RTCageSurface *> &kv : cage_surfaces) {
+			const RTCageSurface &c = *kv.value;
+			if (c.built) {
+				ERR_FAIL_COND(rows.size() != c.table_first || c.tet_geometry.size() != c.tet_blas.size());
+				for (const RT_GeometryData &g : c.tet_geometry) {
+					rows.push_back(g);
+				}
+			}
+		}
+		template_upload = rows.size() * sizeof(RT_GeometryData);
+		_rt_update_or_grow_storage(row_templates, template_capacity, rows.ptr(), template_upload, "RT cage row templates");
 	}
 	_rt_update_or_grow_storage(cage_tet_buffer, cage_tet_capacity, cage_table_corners.ptr(), cage_table_corners.size() * sizeof(uint32_t), "RT cage tets");
 	_rt_update_or_grow_storage(cage_rest_buffer, cage_rest_capacity, cage_table_rest.ptr(), cage_table_rest.size() * sizeof(float), "RT cage rest inverses");
@@ -4555,8 +4570,34 @@ bool RenderRaytracing::_write_cage_transforms(RTViewportState *p_state) {
 		cage_error_buffer = rd->storage_buffer_create(cage_error_capacity);
 		rd->set_resource_name(cage_error_buffer, "RT cage level errors");
 	}
-	const RID buffers[] = { capture_arena, cage_tet_buffer, cage_rest_buffer, cage_job_buffer, cage_records_buffer, cage_blas_buffer, cage_record_table_buffer, cage_level_buffer, cage_interp_buffer, cage_error_buffer };
-	for (int b = 0; b < 10; b++) {
+	static_assert(offsetof(RT_GeometryData, flags) == 68 && offsetof(RT_GeometryData, layers) == 108 &&
+			offsetof(RT_GeometryData, instance_uniforms_ofs) == 112 && offsetof(RT_GeometryData, instance_data_address) == 128 &&
+			offsetof(RT_GeometryData, material_index) == 144);
+	if (tail_rows) {
+		ERR_FAIL_COND_V(!row_templates.is_valid() || geometry_row_count > (1u << 24), false);
+		auto reserve_rows = [&](RID &buffer, uint32_t &capacity, uint32_t stride, const char *name) {
+			if (capacity < geometry_row_count * stride) {
+				_free_rid_if_valid(buffer);
+				capacity = MIN(1u << 24, geometry_row_count + geometry_row_count / 8) * stride;
+				buffer = rd->storage_buffer_create(capacity);
+				rd->set_resource_name(buffer, name);
+				if (p_state->persistent) {
+					p_state->persistent->upload_all = true;
+				}
+			}
+		};
+		reserve_rows(p_state->geometry_buffer, p_state->geometry_buffer_capacity, sizeof(RT_GeometryData), "RT Geometry Buffer");
+		reserve_rows(p_state->motion_index_buffer, p_state->motion_index_buffer_capacity, 4, "RT Motion Index Buffer");
+		upload_row_prefix(p_state);
+		_rt_update_or_grow_storage(row_descriptors, descriptor_capacity, row_groups.ptr(), row_groups.size() * sizeof(RowGroup), "RT cage row descriptors");
+	} else if (!dummy_geometry.is_valid()) {
+		dummy_geometry = rd->storage_buffer_create(16);
+		dummy_motion = rd->storage_buffer_create(16);
+	}
+	const RID buffers[] = { capture_arena, cage_tet_buffer, cage_rest_buffer, cage_job_buffer, cage_records_buffer, cage_blas_buffer, cage_record_table_buffer, cage_level_buffer, cage_interp_buffer, cage_error_buffer,
+		tail_rows ? row_templates : cage_tet_buffer, tail_rows ? row_descriptors : cage_level_buffer,
+		tail_rows ? p_state->geometry_buffer : dummy_geometry, tail_rows ? p_state->motion_index_buffer : dummy_motion };
+	for (int b = 0; b < 14; b++) {
 		RD::Uniform u(RD::UNIFORM_TYPE_STORAGE_BUFFER, b, buffers[b]);
 		uniforms.push_back(u);
 	}
@@ -4574,7 +4615,7 @@ bool RenderRaytracing::_write_cage_transforms(RTViewportState *p_state) {
 		float lod_tolerance;
 		float camera[3];
 		uint32_t row_offset;
-	} push = { jobs, float(RT_CAGE_GROWTH), cage_lod_mode, cage_lod_tolerance, { float(cage_lod_camera.x), float(cage_lod_camera.y), float(cage_lod_camera.z) }, row_offset };
+	} push = { jobs, float(RT_CAGE_GROWTH), cage_lod_mode, cage_lod_tolerance, { float(cage_lod_camera.x), float(cage_lod_camera.y), float(cage_lod_camera.z) }, row_offset + (tail_rows ? uint32_t(geometry_data.size()) : 0u) };
 	const uint32_t groups_x = MIN(jobs, 65535u);
 	RD::ComputeListID list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, cage_shader.pipeline);
@@ -4735,6 +4776,11 @@ void RenderRaytracing::_apply_cage_lod_readbacks() {
 }
 
 void RenderRaytracing::_free_cage_buffers() {
+	_free_rid_if_valid(row_templates);
+	_free_rid_if_valid(row_descriptors);
+	_free_rid_if_valid(dummy_geometry);
+	_free_rid_if_valid(dummy_motion);
+	template_capacity = descriptor_capacity = 0;
 	_free_rid_if_valid(cage_tet_buffer);
 	_free_rid_if_valid(cage_rest_buffer);
 	_free_rid_if_valid(cage_blas_buffer);
@@ -7564,7 +7610,7 @@ void RenderRaytracing::_prepare_tlas(RID &r_tlas, uint32_t &r_max_instances, con
 	}
 }
 
-void RenderRaytracing::finalize_buffers(RTViewportState *p_state) {
+void RenderRaytracing::upload_row_prefix(RTViewportState *p_state) {
 	// Grow-only uploads. Callers must not free these in prepare_frame().
 	RTPersistentInstances *persistent = p_state->persistent && p_state->persistent->active ? p_state->persistent : nullptr;
 	if (persistent) {
@@ -7583,6 +7629,12 @@ void RenderRaytracing::finalize_buffers(RTViewportState *p_state) {
 				geometry_data.ptr(), geometry_data.size() * sizeof(RT_GeometryData), "RT Geometry Buffer");
 		_rt_update_or_grow_storage(p_state->motion_index_buffer, p_state->motion_index_buffer_capacity,
 				motion_indices.ptr(), motion_indices.size() * sizeof(int32_t), "RT Motion Index Buffer");
+	}
+}
+
+void RenderRaytracing::finalize_buffers(RTViewportState *p_state) {
+	if (!tail_rows) {
+		upload_row_prefix(p_state);
 	}
 	material_table.upload();
 	_rt_update_or_grow_storage(p_state->motion_transform_buffer, p_state->motion_transform_buffer_capacity,
@@ -10514,7 +10566,7 @@ void RTTlasBuilder::_push_cage_instances(const RenderRaytracing::RTCageSurface &
 		const RTTriangleFacing facing = rt_triangle_facing(p_key.cull_mode, p_raster_mirror, mirrored, preserve_front_facing);
 		const uint32_t geometry_flags = facing.geometry_flags | _self_shadowing_flag(p_key.tlas_mask);
 		const bool shared = p_instance_data != nullptr && p_motion_index < 0;
-		uint32_t entry_base = rt.geometry_data.size();
+		uint32_t entry_base = rt.gpu_rows ? rt.tail_rows : rt.geometry_data.size();
 		bool push_entries = true;
 		if (shared) {
 			const RenderRaytracing::CageEntryKey key = { p_surf, mirrored };
@@ -10525,7 +10577,26 @@ void RTTlasBuilder::_push_cage_instances(const RenderRaytracing::RTCageSurface &
 				rt.cage_shared_entries.insert(key, entry_base);
 			}
 		}
-		if (push_entries) {
+		uint32_t group_id = 0;
+		if (push_entries && rt.gpu_rows) {
+			RT_GeometryData g = {};
+			_rt_set_entry_material(g, p_mat_data, p_material_flags, p_instance_alpha);
+			const uint64_t addr = shared ? p_instance_data->address : p_instance_data_address;
+			RenderRaytracing::RowGroup group = {};
+			group.count = p_cage.tet_blas.size();
+			group.flags = geometry_flags | ((shared && addr) ? RT_GEOM_FLAG_CAGE_RECORD : 0);
+			group.layers = p_layers;
+			group.uniforms = p_uniforms_ofs;
+			group.lo = uint32_t(addr);
+			group.hi = uint32_t(addr >> 32);
+			group.layout = addr ? p_instance_data->layout : 0;
+			group.motion = uint32_t(p_motion_index);
+			group.material = g.material_index;
+			group.material_flags = g.material_flags;
+			rt.row_groups.push_back(group);
+			group_id = rt.row_groups.size();
+			rt.tail_rows += group.count;
+		} else if (push_entries) {
 			// Every level's entries: the cage pass picks the level per copy.
 			uint32_t level = 0;
 			for (uint32_t t = 0; t < p_cage.tet_blas.size(); t++) {
@@ -10549,6 +10620,7 @@ void RTTlasBuilder::_push_cage_instances(const RenderRaytracing::RTCageSurface &
 			}
 		}
 		rt.add_cage_job(p_surf, p_cage, *capture, p_drawn_instance, p_capture_to_world, entry_base, p_key.tlas_mask, p_key.sbt_offset, _rt_tlas_flags(p_key, facing), shared ? p_drawn_instance : 0);
+		rt.cage_jobs[rt.cage_jobs.size() - 1].pad = group_id;
 		return;
 	}
 
@@ -10920,6 +10992,10 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	LocalVector<RID> cage_blas;
 	RENDER_TIMESTAMP("RT Cage Builds");
 	_build_requested_cages(cage_blas);
+	static const bool enabled = OS::get_singleton()->get_environment("BERLENGA_GPU_ROWS") == "1";
+	gpu_rows = enabled;
+	tail_rows = template_upload = 0;
+	row_groups.clear();
 	_update_cage_table();
 	cage_jobs.clear();
 	cage_job_keys.clear();
@@ -10946,6 +11022,7 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
 	builder.add_multimesh_surfaces();
 	cpu_t[3] = cpu_stats_interval > 0 ? OS::get_singleton()->get_ticks_usec() : 0;
 	_persistent_finish(state);
+	geometry_row_count += tail_rows;
 	builder.finish();
 	RENDER_TIMESTAMP("RT Cage Transforms");
 	if (!_write_cage_transforms(state)) {

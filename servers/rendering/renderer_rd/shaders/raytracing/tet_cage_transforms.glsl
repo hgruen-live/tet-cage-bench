@@ -77,6 +77,11 @@ layout(set = 0, binding = 9, std430) restrict writeonly buffer Errors {
 	vec4 errors[]; // Per job: each coarser level's error (-1: none), then the distance of its nearest corner.
 };
 
+layout(set = 0, binding = 10, std430) readonly buffer RowTemplates { uvec4 src_rows[]; };
+layout(set = 0, binding = 11, std430) readonly buffer RowGroups { uvec4 descriptors[]; };
+layout(set = 0, binding = 12, std430) writeonly buffer GeometryOut { uvec4 dst_rows[]; };
+layout(set = 0, binding = 13, std430) writeonly buffer MotionOut { uint dst_motion[]; };
+
 layout(push_constant, std430) uniform Params {
 	uint job_count;
 	float growth;
@@ -142,6 +147,27 @@ void main() {
 	}
 	if (!valid) {
 		return;
+	}
+	// One owner per shared range. Copy all LODs, regardless of this owner's selected level.
+	if (job.pad != 0u) {
+		uint base = (job.pad - 1u) * 3u;
+		uvec4 a = descriptors[base];
+		uvec4 b = descriptors[base + 1u];
+		uvec2 mat = descriptors[base + 2u].xy;
+		uint first = levels[job.level_first].x;
+		for (uint t = lid; t < a.x; t += 64u) {
+			uint dst = params.row_offset + job.entry_base + t;
+			for (uint k = 0u; k < 10u; k++) {
+				uvec4 v = src_rows[(first + t) * 10u + k];
+				if (k == 4u) v.y |= a.y;
+				if (k == 6u) v.w = a.z;
+				if (k == 7u) v.x = a.w;
+				if (k == 8u && (b.x | b.y) != 0u) v.xyz = b.xyz;
+				if (k == 9u) v.xy = mat;
+				dst_rows[dst * 10u + k] = v;
+			}
+			dst_motion[dst] = b.w;
+		}
 	}
 	uvec4 lv = levels[job.level_first + min(job.level, job.level_count - 1u)];
 

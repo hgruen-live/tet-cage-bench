@@ -2036,6 +2036,18 @@ private:
 	uint32_t cage_error_capacity = 0;
 	static void _on_cage_errors_read(const PackedByteArray &p_data, uint64_t p_ticket);
 	void _apply_cage_lod_readbacks();
+	struct RowGroup {
+		uint32_t count, flags, layers, uniforms;
+		uint32_t lo, hi, layout, motion;
+		uint32_t material, material_flags, reserved[2];
+	};
+	static_assert(sizeof(RowGroup) == 48);
+	LocalVector<RowGroup> row_groups;
+	bool gpu_rows = false;
+	uint32_t tail_rows = 0, template_upload = 0;
+	RID row_templates, row_descriptors, dummy_geometry, dummy_motion;
+	uint32_t template_capacity = 0, descriptor_capacity = 0;
+	void upload_row_prefix(RTViewportState *p_state);
 	RID cage_tet_buffer;
 	RID cage_rest_buffer;
 	RID cage_blas_buffer;
