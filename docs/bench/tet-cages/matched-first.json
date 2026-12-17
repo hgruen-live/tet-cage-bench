@@ -1,0 +1,34 @@
+{
+  "metrics-1-off": {
+    "samples": 230400,
+    "callback_median_ms": 71.796,
+    "callback_p95_ms": 102.663,
+    "trace_median_ms": 5.3792,
+    "trace_p95_ms": 6.282816,
+    "frames": 120,
+    "copies_by_band": [
+      7298,
+      5156,
+      12218
+    ],
+    "median_records": 0.0,
+    "median_refit_triangles": 78020487.0,
+    "peak_device_mib": 18526
+  },
+  "metrics-1-on": {
+    "samples": 230400,
+    "callback_median_ms": 50.2975,
+    "callback_p95_ms": 100.189,
+    "trace_median_ms": 4.713056,
+    "trace_p95_ms": 5.445888,
+    "frames": 120,
+    "copies_by_band": [
+      7298,
+      5156,
+      12218
+    ],
+    "median_records": 372115.0,
+    "median_refit_triangles": 45906655.0,
+    "peak_device_mib": 12382
+  }
+}

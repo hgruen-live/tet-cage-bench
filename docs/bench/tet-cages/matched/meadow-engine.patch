@@ -1,0 +1,717 @@
+diff --git a/docs/bench/grass/main.gd b/docs/bench/grass/main.gd
+index 910fdb1f..52c51f71 100644
+--- a/docs/bench/grass/main.gd
++++ b/docs/bench/grass/main.gd
+@@ -4734,14 +4734,58 @@ func _next_shot() -> void:
+ 
+ 
+ # --realtime: wall time of live frames (the wind keeps moving, so captures, cages and refits run as in a game).
++# Read completed GPU queries on the default single render thread. GPU and
++# callback indices are separate because query readback is delayed.
++func _tet_sample(rd: RenderingDevice, vp: Viewport, index: int, elapsed_us: int) -> Array:
++	var start_ns := 0
++	var trace_ns := 0
++	var samples := 0
++	var pairs := 0
++	for k in rd.get_captured_timestamps_count():
++		var marker := rd.get_captured_timestamp_name(k)
++		if marker == "PT Trace Begin":
++			start_ns = rd.get_captured_timestamp_gpu_time(k)
++		elif start_ns > 0 and marker.begins_with("PT Trace End "):
++			var stop_ns := rd.get_captured_timestamp_gpu_time(k)
++			if stop_ns > start_ns:
++				trace_ns += stop_ns - start_ns
++				samples += marker.trim_prefix("PT Trace End ").to_int()
++				pairs += 1
++			start_ns = 0
++	var row := [index, elapsed_us, rd.get_captured_timestamps_frame(), pairs, samples, trace_ns]
++	for metric in [Viewport.RENDER_INFO_RT_PENDING_SURFACES, Viewport.RENDER_INFO_RT_TLAS_INSTANCES,
++			Viewport.RENDER_INFO_RT_BLAS_BUILDS, Viewport.RENDER_INFO_RT_BLAS_REFITS,
++			Viewport.RENDER_INFO_RT_DYNAMIC_UPDATED, Viewport.RENDER_INFO_RT_DYNAMIC_HELD,
++			Viewport.RENDER_INFO_RT_DYNAMIC_BUDGET_LIMITED]:
++		row.append(vp.get_render_info(Viewport.RENDER_INFO_TYPE_VISIBLE, metric))
++	return row
++
++
+ func _time_realtime() -> void:
++	var record := OS.get_cmdline_user_args().has("--tet-metrics")
++	var rows := []
++	var device := RenderingServer.get_rendering_device()
++	if record:
++		if device == null or time_frames < 1:
++			get_tree().quit(2)
++			return
++		print("TET_CONFIG gpu=", device.get_device_name(), " cages=", ProjectSettings.get_setting("rendering/pathtracing/tet_cages"), " partitioned_requested=", ProjectSettings.get_setting("rendering/pathtracing/partitioned_tlas"))
++		Engine.time_scale = 1.0
++		for warmup in 30:
++			await RenderingServer.frame_post_draw
+ 	var ms := PackedFloat64Array()
+ 	var last := Time.get_ticks_usec()
+ 	for i in time_frames:
+ 		await RenderingServer.frame_post_draw
+ 		var now := Time.get_ticks_usec()
+ 		ms.append((now - last) / 1000.0)
++		if record:
++			rows.append(_tet_sample(device, get_viewport(), i, now - last))
+ 		last = now
++	if record:
++		Engine.time_scale = 0.0
++		for row in rows:
++			print("TET_ROW ", ",".join(PackedStringArray(row)))
+ 	var sorted := ms.duplicate()
+ 	sorted.sort()
+ 	var mean := 0.0
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.cpp b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+index 9c8d822e..c1f67089 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -2228,6 +2228,9 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t
+ 	context_device = context_driver->device_get(p_device_index);
+ 	physical_device = context_driver->physical_device_get(p_device_index);
+ 	frame_count = p_frame_count;
++	if (OS::get_singleton()->has_environment("BERLENGA_TET_PROFILE")) {
++		tet_slots.resize(frame_count);
++	}
+ 
+ 	// Copy the queue family properties the context already retrieved.
+ 	uint32_t queue_family_count = context_driver->queue_family_get_count(p_device_index);
+@@ -2400,7 +2403,22 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
+ 	VmaMemoryUsage vma_usage = VMA_MEMORY_USAGE_UNKNOWN;
+ 	uint32_t vma_flags_to_remove = 0;
+ 
++	// Static acceleration structure input buffers. Exclude host-visible BAR memory on discrete GPUs
++	// with a private device heap. Unified-memory hardware can have only shared types.
++	const bool tlas_input = p_allocation_type == MEMORY_ALLOCATION_TYPE_GPU && create_info.usage == (VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
+ 	VmaAllocationCreateInfo alloc_create_info = {};
++	const bool private_input = p_allocation_type == MEMORY_ALLOCATION_TYPE_GPU && p_usage.has_flag(BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) && !p_usage.has_flag(BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT);
++	if (private_input) {
++		const VkPhysicalDeviceMemoryProperties *props = nullptr;
++		vmaGetMemoryProperties(allocator, &props);
++		alloc_create_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++		for (uint32_t i = 0; i < props->memoryTypeCount; ++i) {
++			const auto flags = props->memoryTypes[i].propertyFlags;
++			if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
++				alloc_create_info.memoryTypeBits |= 1u << i;
++			}
++		}
++	}
+ 	switch (p_allocation_type) {
+ 		case MEMORY_ALLOCATION_TYPE_CPU: {
+ 			bool is_src = p_usage.has_flag(BUFFER_USAGE_TRANSFER_FROM_BIT);
+@@ -2432,8 +2450,9 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
+ 			alloc_create_info.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+ 			if (p_size <= SMALL_ALLOCATION_MAX_SIZE) {
+ 				uint32_t mem_type_index = 0;
+-				vmaFindMemoryTypeIndexForBufferInfo(allocator, &create_info, &alloc_create_info, &mem_type_index);
+-				alloc_create_info.pool = _find_or_create_small_allocs_pool(mem_type_index);
++				if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &create_info, &alloc_create_info, &mem_type_index) == VK_SUCCESS) {
++					alloc_create_info.pool = _find_or_create_small_allocs_pool(mem_type_index);
++				}
+ 			}
+ 		} break;
+ 	}
+@@ -2463,6 +2482,17 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
+ 		ERR_FAIL_COND_V_MSG(err, BufferID(), vformat("Can't bind memory to buffer of size: %d (VkResult error %d).", p_size, err));
+ 	}
+ 
++	if (p_usage.has_flag(BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT)) {
++		VkMemoryPropertyFlags flags = 0;
++		vmaGetAllocationMemoryProperties(allocator, allocation, &flags);
++		if (!tlas_input && (!(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) || (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))) {
++			WARN_PRINT_ONCE("AS input allocation outside private GPU memory. Check dynamic or shared memory use.");
++		}
++		if (tlas_input) {
++			print_verbose(vformat("TLAS_INPUT bytes=%d type=%d device_local=%d host_visible=%d", p_size, alloc_info.memoryType, int(bool(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)), int(bool(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))));
++		}
++	}
++
+ 	// Bookkeep.
+ 	BufferInfo *buf_info;
+ 	if (p_usage.has_flag(BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT)) {
+@@ -2480,6 +2510,8 @@ RDD::BufferID RenderingDeviceDriverVulkan::buffer_create(uint64_t p_size, BitFie
+ 	} else {
+ 		buf_info = VersatileResource::allocate<BufferInfo>(resources_allocator);
+ 	}
++	buf_info->tet_input = tlas_input;
++	buf_info->tet_upload = p_allocation_type == MEMORY_ALLOCATION_TYPE_CPU;
+ 	buf_info->vk_buffer = vk_buffer;
+ 	buf_info->allocation.handle = allocation;
+ 	buf_info->allocation.size = alloc_info.size;
+@@ -5700,7 +5732,16 @@ void RenderingDeviceDriverVulkan::command_copy_buffer(CommandBufferID p_cmd_buff
+ 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+ 	const BufferInfo *src_buf_info = (const BufferInfo *)p_src_buffer.id;
+ 	const BufferInfo *dst_buf_info = (const BufferInfo *)p_dst_buffer.id;
++	int query = -1;
++	if (dst_buf_info->tet_input && !tet_slots.is_empty()) {
++		uint64_t bytes = 0;
++		for (uint32_t i = 0; i < p_regions.size(); ++i) {
++			bytes += p_regions[i].size;
++		}
++		query = _tet_start(p_cmd_buffer, src_buf_info->tet_upload ? "upload" : "cage_copy", bytes);
++	}
+ 	vkCmdCopyBuffer(command_buffer->vk_command_buffer, src_buf_info->vk_buffer, dst_buf_info->vk_buffer, p_regions.size(), (const VkBufferCopy *)p_regions.ptr());
++	_tet_stop(p_cmd_buffer, query);
+ }
+ 
+ void RenderingDeviceDriverVulkan::command_copy_texture(CommandBufferID p_cmd_buffer, TextureID p_src_texture, TextureLayout p_src_texture_layout, TextureID p_dst_texture, TextureLayout p_dst_texture_layout, VectorView<TextureCopyRegion> p_regions) {
+@@ -7435,7 +7476,11 @@ void RenderingDeviceDriverVulkan::command_build_blas(CommandBufferID p_cmd_buffe
+ 
+ 	const VkAccelerationStructureBuildRangeInfoKHR *range_infos = accel_info->range_infos.ptr();
+ 
++	// Skip initial construction of the static mini-BLASes (many thousands of calls).
++	static const bool time_deformation = OS::get_singleton()->has_environment("BERLENGA_BENCH_BLAS");
++	const int query = time_deformation && Engine::get_singleton()->get_frames_drawn() >= 50 ? _tet_start(p_cmd_buffer, "blas") : -1;
+ 	vkCmdBuildAccelerationStructuresKHR(command_buffer->vk_command_buffer, 1, build_info, &range_infos);
++	_tet_stop(p_cmd_buffer, query);
+ #endif
+ }
+ 
+@@ -7453,7 +7498,11 @@ void RenderingDeviceDriverVulkan::command_update_blas(CommandBufferID p_cmd_buff
+ 
+ 	const VkAccelerationStructureBuildRangeInfoKHR *range_infos = accel_info->range_infos.ptr();
+ 
++	// Skip initial construction of the static mini-BLASes (many thousands of calls).
++	static const bool time_deformation = OS::get_singleton()->has_environment("BERLENGA_BENCH_BLAS");
++	const int query = time_deformation && Engine::get_singleton()->get_frames_drawn() >= 50 ? _tet_start(p_cmd_buffer, "refit") : -1;
+ 	device_functions.CmdBuildAccelerationStructuresKHR(command_buffer->vk_command_buffer, 1, build_info, &range_infos);
++	_tet_stop(p_cmd_buffer, query);
+ #endif
+ }
+ 
+@@ -7944,7 +7993,9 @@ void RenderingDeviceDriverVulkan::command_build_tlas(CommandBufferID p_cmd_buffe
+ 		ptlas_build.scratchData = _align_up_address(buffer_get_device_address(p_scratch_buffer) + p_scratch_offset, accel_info->scratch_alignment);
+ 		ptlas_build.srcInfos = header;
+ 		ptlas_build.srcInfosCount = header + 3 * sizeof(VkBuildPartitionedAccelerationStructureIndirectCommandNV);
++		const int query = _tet_start(p_cmd_buffer, "ptlas", 0);
+ 		vkCmdBuildPartitionedAccelerationStructuresNV(command_buffer->vk_command_buffer, &ptlas_build);
++		_tet_stop(p_cmd_buffer, query);
+ 		return;
+ 	}
+ 
+@@ -7957,7 +8008,9 @@ void RenderingDeviceDriverVulkan::command_build_tlas(CommandBufferID p_cmd_buffe
+ 
+ 	const VkAccelerationStructureBuildRangeInfoKHR *range_infos = accel_info->range_infos.ptr();
+ 
++	const int query = _tet_start(p_cmd_buffer, "tlas", 0);
+ 	device_functions.CmdBuildAccelerationStructuresKHR(command_buffer->vk_command_buffer, 1, build_info, &range_infos);
++	_tet_stop(p_cmd_buffer, query);
+ #endif
+ }
+ 
+@@ -8444,6 +8497,7 @@ void RenderingDeviceDriverVulkan::command_bind_compute_pipeline(CommandBufferID
+ 	_breadcrumb_pipeline_bind(p_cmd_buffer, (uint64_t)p_pipeline.id);
+ #endif
+ 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
++	command_buffer->tet_bound = tet_pipeline == (VkPipeline)p_pipeline.id;
+ 	vkCmdBindPipeline(command_buffer->vk_command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p_pipeline.id);
+ }
+ 
+@@ -8483,7 +8537,9 @@ void RenderingDeviceDriverVulkan::command_bind_compute_uniform_sets(CommandBuffe
+ 
+ void RenderingDeviceDriverVulkan::command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) {
+ 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
++	const int query = command_buffer->tet_bound ? _tet_start(p_cmd_buffer, "transform") : -1;
+ 	vkCmdDispatch(command_buffer->vk_command_buffer, p_x_groups, p_y_groups, p_z_groups);
++	_tet_stop(p_cmd_buffer, query);
+ }
+ 
+ void RenderingDeviceDriverVulkan::command_compute_dispatch_indirect(CommandBufferID p_cmd_buffer, BufferID p_indirect_buffer, uint64_t p_offset) {
+@@ -8524,6 +8580,10 @@ RDD::PipelineID RenderingDeviceDriverVulkan::compute_pipeline_create(ShaderID p_
+ 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
+ 	VkResult err = vkCreateComputePipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+ 	ERR_FAIL_COND_V_MSG(err, PipelineID(), vformat("Couldn't create Vulkan compute pipelines (VkResult error %d).", err));
++	if (!tet_slots.is_empty() && shader_info->name.contains("TetCageTransforms")) {
++		tet_pipeline = vk_pipeline;
++		print_line("TET_PIPELINE ", shader_info->name);
++	}
+ 
+ 	return PipelineID(vk_pipeline);
+ }
+@@ -9004,8 +9064,50 @@ inline String RenderingDeviceDriverVulkan::get_vulkan_result(VkResult err) {
+ /**** SUBMISSION ****/
+ /********************/
+ 
++int RenderingDeviceDriverVulkan::_tet_start(CommandBufferID p_cmd, const char *p_pass, uint64_t p_bytes) {
++	if (!tet_active || !tet_active->pool) {
++		return -1;
++	}
++	MutexLock lock(tet_lock);
++	const uint32_t index = 2 * tet_active->entries.size();
++	ERR_FAIL_COND_V_MSG(index >= 256, -1, "TET_QUERY_OVERFLOW");
++	tet_active->entries.push_back({ p_pass, p_bytes });
++	const CommandBufferInfo *cb = (const CommandBufferInfo *)p_cmd.id;
++	vkCmdResetQueryPool(cb->vk_command_buffer, (VkQueryPool)tet_active->pool.id, index, 2);
++	command_timestamp_write(p_cmd, tet_active->pool, index);
++	return index;
++}
++
++void RenderingDeviceDriverVulkan::_tet_stop(CommandBufferID p_cmd, int p_index) {
++	if (p_index >= 0) {
++		command_timestamp_write(p_cmd, tet_active->pool, p_index + 1);
++	}
++}
++
+ void RenderingDeviceDriverVulkan::begin_segment(uint32_t p_frame_index, uint32_t p_frames_drawn) {
+-	// Per-frame segments are not required in Vulkan.
++	if (!tet_slots.is_empty()) {
++		tet_active = &tet_slots[p_frame_index];
++		TetQueries &slot = *tet_active;
++		if (!slot.pool) {
++			slot.pool = timestamp_query_pool_create(256);
++		}
++		if (!slot.entries.is_empty()) {
++			uint64_t ticks[256];
++			const uint32_t count = 2 * slot.entries.size();
++			VkResult status = vkGetQueryPoolResults(vk_device, (VkQueryPool)slot.pool.id, 0, count, sizeof(ticks), ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
++			if (status == VK_SUCCESS) {
++				String line;
++				for (uint32_t i = 0; i < slot.entries.size(); ++i) {
++					const auto &e = slot.entries[i];
++					line += vformat(" %s,%d,%d", e.pass, e.bytes, timestamp_query_result_to_time(ticks[2 * i + 1] - ticks[2 * i]));
++				}
++				print_line("TET_PASSES ", Engine::get_singleton()->get_frames_drawn(), line);
++			} else {
++				ERR_PRINT("TET_QUERY_FAILED");
++			}
++			slot.entries.clear();
++		}
++	}
+ 	_respv_parse_cache_release_idle();
+ }
+ 
+@@ -9398,6 +9500,11 @@ RenderingDeviceDriverVulkan::RenderingDeviceDriverVulkan(RenderingContextDriverV
+ }
+ 
+ RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
++	for (TetQueries &slot : tet_slots) {
++		if (slot.pool) {
++			timestamp_query_pool_free(slot.pool);
++		}
++	}
+ #if defined(STREAMLINE_ENABLED)
+ 	if (is_main_device && Streamline::get_singleton()) {
+ 		Streamline::get_singleton()->emit_marker(STREAMLINE_MARKER_BEFORE_DEVICE_DESTROY);
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.h b/drivers/vulkan/rendering_device_driver_vulkan.h
+index e227004d..e67f83a3 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.h
++++ b/drivers/vulkan/rendering_device_driver_vulkan.h
+@@ -157,6 +157,21 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
+ 	RTValidationTracker *rt_validation_tracker = nullptr;
+ 	RenderingContextDriver::Device context_device = {};
+ 	uint32_t frame_count = 1;
++	// Primary render graph recording only. Each frame slot is recycled after its fence.
++	struct TetQueries {
++		QueryPoolID pool;
++		struct Entry {
++			const char *pass;
++			uint64_t bytes;
++		};
++		LocalVector<Entry> entries;
++	};
++	LocalVector<TetQueries> tet_slots;
++	BinaryMutex tet_lock;
++	TetQueries *tet_active = nullptr;
++	VkPipeline tet_pipeline = VK_NULL_HANDLE;
++	int _tet_start(CommandBufferID p_cmd, const char *p_pass, uint64_t p_bytes = 0);
++	void _tet_stop(CommandBufferID p_cmd, int p_index);
+ 	VkPhysicalDevice physical_device = VK_NULL_HANDLE;
+ 	VkPhysicalDeviceProperties physical_device_properties = {};
+ 	VkPhysicalDeviceFeatures physical_device_features = {};
+@@ -269,6 +284,8 @@ public:
+ 	/**** BUFFERS ****/
+ 	/*****************/
+ 	struct BufferInfo {
++		bool tet_input = false;
++		bool tet_upload = false;
+ 		VkBuffer vk_buffer = VK_NULL_HANDLE;
+ 		struct {
+ 			VmaAllocation handle = nullptr;
+@@ -441,6 +458,7 @@ private:
+ 	// ----- BUFFER -----
+ 
+ 	struct CommandBufferInfo {
++		mutable bool tet_bound = false;
+ 		VkCommandBuffer vk_command_buffer = VK_NULL_HANDLE;
+ 		Framebuffer *active_framebuffer = nullptr;
+ 		RenderPassInfo *active_render_pass = nullptr;
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp b/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp
+index 1536c72e..86faa9cc 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_raytracing.cpp
+@@ -2257,12 +2257,41 @@ void RenderRaytracing::set_rest_view(const RenderDataRD *p_render_data) {
+ 	scene_data->cam_projection.get_endpoints(scene_data->cam_transform, rest_view.points);
+ }
+ 
++// Opt-in fixed-camera meadow benchmark. Keep every MultiMesh tile on one route.
++static bool _meadow_bands() {
++	static const bool enabled = OS::get_singleton()->has_environment("BERLENGA_BAND_FAR");
++	return enabled;
++}
++
++template <typename Surface>
++static int _meadow_band(const Surface *p_surf, const Vector3 &p_eye) {
++	if (!_meadow_bands() || !p_surf || !p_surf->shader || !p_surf->shader->rt_capture.far_rest ||
++			!p_surf->owner || !p_surf->owner->data || p_surf->owner->data->base_type != RSE::INSTANCE_MULTIMESH ||
++			p_surf->shader->billboard.is_camera_dependent()) {
++		return -1;
++	}
++	static const float inner = OS::get_singleton()->get_environment("BERLENGA_BAND_NEAR").to_float();
++	static const float outer = OS::get_singleton()->get_environment("BERLENGA_BAND_FAR").to_float();
++	const AABB &box = p_surf->owner->transformed_aabb;
++	const real_t d2 = p_eye.distance_squared_to(p_eye.clamp(box.position, box.position + box.size));
++	return d2 < inner * inner ? 0 : (d2 < outer * outer ? 1 : 2);
++}
++
+ bool RenderRaytracing::is_rest_surface(const void *p_surf, bool p_off_view) const {
+ 	const RenderForwardClustered::GeometryInstanceSurfaceDataCache *surf =
+ 			static_cast<const RenderForwardClustered::GeometryInstanceSurfaceDataCache *>(p_surf);
+ 	if (rest_view.distance <= 0.0f || !surf->shader || !surf->shader->rt_capture.far_rest || !surf->owner) {
+ 		return false;
+ 	}
++	if (_meadow_bands()) {
++		const int band = _meadow_band(surf, rest_view.camera);
++		return band == 2 || (band == 1 && is_cage_animated_surface(p_surf, read_capture_mode()));
++	}
++	// Opt-in benchmark: route eligible visible surfaces through corner capture too.
++	static const bool all_cages = OS::get_singleton()->has_environment("BERLENGA_BENCH_ALL_CAGES");
++	if (all_cages && is_cage_animated_surface(p_surf, read_capture_mode())) {
++		return true;
++	}
+ 	const AABB &aabb = surf->owner->transformed_aabb;
+ 	const Vector3 nearest = rest_view.camera.clamp(aabb.position, aabb.position + aabb.size);
+ 	if (nearest.distance_squared_to(rest_view.camera) <= rest_view.distance * rest_view.distance) {
+@@ -2283,7 +2312,7 @@ RenderRaytracing::RTCageSurface *RenderRaytracing::get_cage_surface(const void *
+ 	r_pending = false;
+ 	const RenderForwardClustered::GeometryInstanceSurfaceDataCache *surf =
+ 			static_cast<const RenderForwardClustered::GeometryInstanceSurfaceDataCache *>(p_surf);
+-	if (!tet_cages || !surf->shader || !surf->shader->rt_capture.far_rest || !surf->owner || !surf->owner->data) {
++	if ((_meadow_bands() && _meadow_band(surf, rest_view.camera) != 1) || !tet_cages || !surf->shader || !surf->shader->rt_capture.far_rest || !surf->owner || !surf->owner->data) {
+ 		return nullptr;
+ 	}
+ 	uint32_t cache_key = 0;
+@@ -2731,7 +2760,7 @@ bool RenderRaytracing::is_cage_animated_surface(const void *p_surf, RTVertexCapt
+ 	const RenderForwardClustered::GeometryInstanceSurfaceDataCache *surf =
+ 			static_cast<const RenderForwardClustered::GeometryInstanceSurfaceDataCache *>(p_surf);
+ 	// Skinned and blend-shape surfaces deform before vertex() runs, so their corners would miss it: they keep far-rest.
+-	return tet_cages && surf->shader && surf->shader->rt_capture.far_rest && !surf->owner->mesh_instance.is_valid() && is_capture_surface(p_surf, p_mode);
++	return tet_cages && (!_meadow_bands() || _meadow_band(surf, rest_view.camera) == 1) && surf->shader && surf->shader->rt_capture.far_rest && !surf->owner->mesh_instance.is_valid() && is_capture_surface(p_surf, p_mode);
+ }
+ 
+ const RenderRaytracing::CageCapture *RenderRaytracing::get_cage_capture(const void *p_surf, const LocalVector<RTCaptureRequest> &p_requests) const {
+@@ -5769,11 +5798,16 @@ Error RenderRaytracing::build_acceleration_structures(RTViewportState *p_state,
+ 	// once the CPU's keys are known.
+ 	RENDER_TIMESTAMP("RT Cage Transforms");
+ 	const bool partitioned = RD::get_singleton()->acceleration_structure_is_partitioned();
++	const uint32_t submitted_jobs = cage_jobs.size();
+ 	if (!_write_cage_transforms(p_state, partitioned ? tlas_builds[0].instances.size() : 0)) {
+ 		// Their entries index records that won't be there.
+ 		cage_record_count = 0;
+ 		return ERR_CANT_CREATE;
+ 	}
++	static const bool log_cage_counts = OS::get_singleton()->has_environment("BERLENGA_CAGE_COUNTS");
++	if (log_cage_counts) {
++		print_line(vformat("TET_BUILD partitioned=%d cpu_slots=%d gpu_records=%d jobs=%d", int(partitioned), tlas_builds[0].instances.size(), cage_record_count, submitted_jobs));
++	}
+ 	if (cage_record_count > 0) {
+ 		uint32_t first = 0;
+ 		if (partitioned) {
+@@ -5815,7 +5849,10 @@ void RenderRaytracing::_ensure_tlas(RID &r_tlas, uint32_t &r_max_instances, uint
+ 		if (r_tlas.is_valid()) {
+ 			RD::get_singleton()->free_rid(r_tlas);
+ 		}
+-		r_max_instances = needed * 2;
++		// Experiment: unused P-TLAS slots require explicit disabled writes on full builds.
++		static const bool tighter = OS::get_singleton()->has_environment("BERLENGA_TIGHT_TLAS");
++		const bool large_cage = tighter && cage_record_count > 0 && needed >= 65536 && RD::get_singleton()->acceleration_structure_is_partitioned();
++		r_max_instances = large_cage ? needed + needed / 16 : needed * 2;
+ 		r_tlas = RD::get_singleton()->tlas_create(r_max_instances, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+ 		RD::get_singleton()->set_resource_name(r_tlas, p_name);
+ 	}
+@@ -7922,6 +7959,9 @@ void RTTlasBuilder::_resolve_merged_jobs(LocalVector<MergedJob> &r_jobs) {
+ 	const RTViewFrustum frustum(render_data);
+ 	for (uint32_t i = 0; i < pending_mm_surfaces.size(); i++) {
+ 		const PendingMMSurface &pending = pending_mm_surfaces[i];
++		if (_meadow_bands() && !pending.bake.captured && rt.is_cage_animated_surface(pending.mm_surf, ctx.capture_mode)) {
++			continue; // A merged static BLAS would bypass cage submission.
++		}
+ 		const uint64_t triangles = pending.source.gpu_buffer.is_valid() ? _rt_merged_triangle_count(pending.source, pending.mesh_surface, pending.bake.captured) : 0;
+ 		if (triangles == 0) {
+ 			continue;
+@@ -8066,7 +8106,7 @@ bool RTTlasBuilder::_add_expanded_mm_surface(const PendingMMSurface &p_pending,
+ 
+ 	// multimesh_set_rt_offscreen_cull(): records outside the viewport's cull band (and 1 m or ten sizes past it, so the
+ 	// band's own lag and their shadows stay covered) that look smaller than the set angle stay out of the TLAS.
+-	const bool cull = source.offscreen_cull > 0.0f && state && state->cull_band_valid && p_pending.bake.billboard_index == UINT32_MAX;
++	const bool cull = !(_meadow_bands() && cage) && source.offscreen_cull > 0.0f && state && state->cull_band_valid && p_pending.bake.billboard_index == UINT32_MAX;
+ 	const float cull_tan = cull ? Math::tan(Math::deg_to_rad(MIN(source.offscreen_cull, 45.0f))) : 0.0f;
+ 	const RT_GeometryData &sg = surf_data->geometry;
+ 	const Vector3 surf_center = Vector3(sg.aabb_pos_x, sg.aabb_pos_y, sg.aabb_pos_z) + Vector3(sg.aabb_size_x, sg.aabb_size_y, sg.aabb_size_z) * 0.5f;
+@@ -8435,6 +8475,55 @@ RTViewportState *RenderRaytracing::build_tlas(const RenderDataRD *p_render_data,
+ 	builder.prewarm_instances();
+ 	RENDER_TIMESTAMP("RT Multimesh Merge");
+ 	builder.add_multimesh_surfaces();
++	if (_meadow_bands()) {
++		// Audit recorded capture draws, not just requested settings. Count surface copies.
++		uint64_t copies[3] = {};
++		uint64_t vertices[3] = {};
++		uint64_t ordinary[3] = {};
++		uint64_t corners[3] = {};
++		uint64_t signature[3] = {};
++		HashSet<const void *> full;
++		HashSet<const void *> caged;
++		for (const RTCaptureRequest &request : r_captures) {
++			if (request.recorded) {
++				(request.cage_corners ? caged : full).insert(request.surf);
++			}
++		}
++		const auto &list = *p_render_data->rt_instances;
++		for (uint32_t i = 0; i < uint32_t(list.size()); ++i) {
++			const auto *inst = static_cast<const RenderForwardClustered::GeometryInstanceForwardClustered *>(list[i]);
++			if (!inst || !inst->data || inst->data->base_type != RSE::INSTANCE_MULTIMESH) {
++				continue;
++			}
++			RTInstanceSource src;
++			if (!_rt_instance_source(inst->data->base_type, inst->data->base, src)) {
++				continue;
++			}
++			for (const auto *surf = inst->surface_caches; surf; surf = surf->next) {
++				const int b = _meadow_band(surf, rest_view.camera);
++				if (b < 0 || !is_capture_surface(surf, ctx.capture_mode)) {
++					continue;
++				}
++				const uint32_t n = _rt_drawn_instances(src, false).count;
++				const uint32_t v = ctx.mesh_storage->mesh_surface_get_vertex_count(surf->surface);
++				copies[b] += n;
++				vertices[b] += uint64_t(n) * v;
++				ordinary[b] += full.has(surf) ? n : 0;
++				corners[b] += caged.has(surf) ? n : 0;
++				uint32_t h = hash_murmur3_one_32(n, v);
++				for (int axis = 0; axis < 3; ++axis) {
++					h = hash_murmur3_one_float(inst->transformed_aabb.position[axis], h);
++					h = hash_murmur3_one_float(inst->transformed_aabb.size[axis], h);
++				}
++				signature[b] += h;
++			}
++		}
++		String line;
++		for (int b = 0; b < 3; ++b) {
++			line += vformat(" %d,%d,%d,%d,%d", copies[b], vertices[b], ordinary[b], corners[b], signature[b]);
++		}
++		print_line("MEADOW_BANDS ", Engine::get_singleton()->get_frames_drawn(), line);
++	}
+ 	_persistent_finish(state);
+ 	builder.finish();
+ 	SceneShaderRaytracing::get_singleton()->finalize_custom_shaders();
+diff --git a/servers/rendering/rendering_device.cpp b/servers/rendering/rendering_device.cpp
+index 1333b508..8ea765f6 100644
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -984,6 +984,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
+ 	}
+ 	ERR_FAIL_COND_V(err != OK, err);
+ 
++	draw_graph.add_full_barrier(); // Transfer writes before standalone AS reads.
+ 	draw_graph.add_tlas_build(tlas->driver_id, tlas->scratch_buffer, build.instance_buffer, build.instance_offset, build.instance_count, tlas->draw_tracker, draw_trackers);
+ 	driver->acceleration_structure_debug_record_build(tlas->driver_id, false, frames_drawn);
+ 	tlas->build_serial = ++acceleration_structure_build_serial;
+@@ -993,7 +994,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
+ }
+ 
+ // Takes p_size bytes of a CPU-visible instance buffer of p_tlas that the GPU is done with.
+-Error RenderingDevice::_tlas_instance_staging(AccelerationStructure *p_tlas, uint32_t p_size, uint32_t &r_buffer_index, uint32_t &r_offset) {
++Error RenderingDevice::_tlas_instance_staging(AccelerationStructure *p_tlas, uint32_t p_size, uint32_t &r_buffer_index, uint32_t &r_offset, bool p_upload_only) {
+ 	uint32_t instance_size = driver->api_trait_get(RDD::API_TRAIT_ACCELERATION_STRUCTURE_INSTANCE_SIZE);
+ 	uint32_t instance_buffer_size = instance_size * p_tlas->max_instance_count;
+ 	if (p_tlas->ptlas) {
+@@ -1015,7 +1016,7 @@ Error RenderingDevice::_tlas_instance_staging(AccelerationStructure *p_tlas, uin
+ 			instance_buffer.used_size = 0;
+ 		}
+ 
+-		if (frames_drawn == instance_buffer.frame_used && (instance_buffer.used_size + instance_buffer_used_size) <= instance_buffer_size) {
++		if (frames_drawn == instance_buffer.frame_used && (uint64_t(instance_buffer.used_size) + instance_buffer_used_size) <= instance_buffer_size) {
+ 			instance_buffer_offset = instance_buffer.used_size;
+ 			instance_buffer.used_size += instance_buffer_used_size;
+ 			instance_buffer_index = i;
+@@ -1024,8 +1025,8 @@ Error RenderingDevice::_tlas_instance_staging(AccelerationStructure *p_tlas, uin
+ 	}
+ 
+ 	if (instance_buffer_index == UINT32_MAX) {
+-		// Transfer destination too: records written on the GPU (TLASBuild::appended_records) are copied after the others.
+-		RDD::BufferID instance_buffer_driver_id = driver->buffer_create(instance_buffer_size, RDD::BUFFER_USAGE_TRANSFER_FROM_BIT | RDD::BUFFER_USAGE_TRANSFER_TO_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT | RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn);
++		// Mapped memory is only an upload source. Builds read device_input or keyed.buffer.
++		RDD::BufferID instance_buffer_driver_id = driver->buffer_create(instance_buffer_size, RDD::BUFFER_USAGE_TRANSFER_FROM_BIT, RDD::MEMORY_ALLOCATION_TYPE_CPU, frames_drawn);
+ 		ERR_FAIL_COND_V(!instance_buffer_driver_id, ERR_CANT_CREATE);
+ 
+ 		uint8_t *data_ptr = driver->buffer_map(instance_buffer_driver_id);
+@@ -1039,13 +1040,20 @@ Error RenderingDevice::_tlas_instance_staging(AccelerationStructure *p_tlas, uin
+ 		AccelerationStructure::InstanceBuffer instance_buffer;
+ 		instance_buffer.driver_id = instance_buffer_driver_id;
+ 		instance_buffer.frame_used = frames_drawn;
+-		instance_buffer.used_size = 0;
++		instance_buffer.used_size = instance_buffer_used_size;
++		instance_buffer.capacity = instance_buffer_size;
+ 		instance_buffer.data_ptr = data_ptr;
+ 
+ 		instance_buffer_index = p_tlas->instance_buffers.size();
+ 		p_tlas->instance_buffers.push_back(instance_buffer);
+ 	}
+ 
++	auto &slot = p_tlas->instance_buffers[instance_buffer_index];
++	if (!p_upload_only && !slot.device_input) {
++		slot.device_input = driver->buffer_create(instance_buffer_size, RDD::BUFFER_USAGE_TRANSFER_TO_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT | RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
++		ERR_FAIL_COND_V(!slot.device_input, ERR_CANT_CREATE);
++		buffer_memory.add(instance_buffer_size);
++	}
+ 	r_buffer_index = instance_buffer_index;
+ 	r_offset = instance_buffer_offset;
+ 	return OK;
+@@ -1134,7 +1142,17 @@ Error RenderingDevice::_tlas_write_instances(AccelerationStructure *p_tlas, RID
+ 	}
+ 	memcpy(instance_dst, chunk, instance_size * chunk_count);
+ 
+-	r_build.instance_buffer = instance_buffer.driver_id;
++	if (written) {
++		RDG::RecordedBufferCopy copy;
++		copy.source = instance_buffer.driver_id;
++		copy.region.src_offset = instance_buffer_offset;
++		copy.region.dst_offset = instance_buffer_offset;
++		copy.region.size = uint64_t(written) * instance_size;
++		LocalVector<RDG::RecordedBufferCopy> copies;
++		copies.push_back(copy);
++		draw_graph.add_buffer_update_untracked(instance_buffer.device_input, copies);
++	}
++	r_build.instance_buffer = instance_buffer.device_input;
+ 	r_build.instance_offset = instance_buffer_offset;
+ 	r_build.instance_count = written;
+ 	p_tlas->invalidated = false;
+@@ -1264,7 +1282,7 @@ Error RenderingDevice::_tlas_write_keyed(AccelerationStructure *p_tlas, Span<Acc
+ 	if (staged > 0) {
+ 		uint32_t buffer_index = 0;
+ 		uint32_t offset = 0;
+-		Error err = _tlas_instance_staging(p_tlas, staged * instance_size, buffer_index, offset);
++		Error err = _tlas_instance_staging(p_tlas, staged * instance_size, buffer_index, offset, true);
+ 		ERR_FAIL_COND_V(err != OK, err);
+ 		const AccelerationStructure::InstanceBuffer &staging = p_tlas->instance_buffers[buffer_index];
+ 
+@@ -1417,10 +1435,20 @@ Error RenderingDevice::_tlas_batch_add(const TLASBuild &p_build) {
+ 	build.acceleration_structure = tlas->driver_id;
+ 	Error err = OK;
+ 	const uint32_t extra = p_build.appended_records.is_valid() ? p_build.appended_count : 0;
++	static const bool time_normal = OS::get_singleton()->has_environment("BERLENGA_TET_PROFILE");
++	const uint64_t normal_start = time_normal && !tlas->ptlas ? OS::get_singleton()->get_ticks_usec() : 0;
+ 	if (tlas->ptlas) {
+ 		ERR_FAIL_COND_V_MSG(extra > 0 && p_build.appended_first != p_build.instances.size(), ERR_INVALID_PARAMETER, vformat("Partitioned TLAS records written on the GPU start at instance %d, but there are %d instances.", p_build.appended_first, p_build.instances.size()));
+ 		bool skip = false;
++		static const bool time_cpu = OS::get_singleton()->has_environment("BERLENGA_TET_PROFILE");
++		const bool relocated = tlas->ptlas->relocation_serial != acceleration_structure_compaction.relocation_serial;
++		const bool fresh = !tlas->ptlas->built || relocated || tlas->ptlas->rebuilt_cursor < ptlas_rebuilt_base;
++		const uint64_t start_us = time_cpu ? OS::get_singleton()->get_ticks_usec() : 0;
+ 		err = _ptlas_write(tlas, p_build.tlas, p_build.instances, p_build.changed, !p_build.keyed, p_build.origin, nullptr, build, skip, extra > 0 ? p_build.appended_records : RID(), extra);
++		if (time_cpu) {
++			const uint64_t elapsed = OS::get_singleton()->get_ticks_usec() - start_us;
++			print_line("TET_PACK ", Engine::get_singleton()->get_frames_drawn(), " ", elapsed, " ", extra, " ", int(fresh), " ", int(relocated), " ", tlas->max_instance_count, " ", tlas->ptlas->last_writes, " ", p_build.instances.size());
++		}
+ 		if (err == OK && skip) {
+ 			tlas->build_serial = acceleration_structure_build_serial;
+ 			tlas->relocation_serial = acceleration_structure_compaction.relocation_serial;
+@@ -1438,6 +1466,10 @@ Error RenderingDevice::_tlas_batch_add(const TLASBuild &p_build) {
+ 	if (err == OK && extra > 0 && !tlas->ptlas) {
+ 		err = _tlas_record_appended(p_build, build);
+ 	}
++	if (time_normal && !tlas->ptlas && err == OK) {
++		const uint64_t elapsed = OS::get_singleton()->get_ticks_usec() - normal_start;
++		print_line("TET_NORMAL ", Engine::get_singleton()->get_frames_drawn(), " ", elapsed, " ", extra, " ", build.instance_count);
++	}
+ 	if (err == OK) {
+ 		err = _acceleration_structure_batch_push(build);
+ 	}
+@@ -9514,13 +9546,15 @@ void RenderingDevice::_free_pending_resources(int p_frame) {
+ 		}
+ 
+ 		if (!acceleration_structure.instance_buffers.is_empty()) {
+-			uint32_t instance_buffer_size = driver->api_trait_get(RDD::API_TRAIT_ACCELERATION_STRUCTURE_INSTANCE_SIZE) * acceleration_structure.max_instance_count;
+ 			for (AccelerationStructure::InstanceBuffer &instance_buffer : acceleration_structure.instance_buffers) {
+ 				driver->buffer_unmap(instance_buffer.driver_id);
+ 				driver->buffer_free(instance_buffer.driver_id);
++				buffer_memory.sub(instance_buffer.capacity);
++				if (instance_buffer.device_input) {
++					driver->buffer_free(instance_buffer.device_input);
++					buffer_memory.sub(instance_buffer.capacity);
++				}
+ 			}
+-
+-			buffer_memory.sub(instance_buffer_size * acceleration_structure.instance_buffers.size());
+ 		}
+ 
+ 		if (acceleration_structure.keyed.buffer) {
+diff --git a/servers/rendering/rendering_device.h b/servers/rendering/rendering_device.h
+index 9ed7ded1..f198f7ad 100644
+--- a/servers/rendering/rendering_device.h
++++ b/servers/rendering/rendering_device.h
+@@ -1453,6 +1453,8 @@ private:
+ 		PTLASState *ptlas = nullptr; // Partitioned mode only.
+ 
+ 		struct InstanceBuffer {
++			RDD::BufferID device_input;
++			uint32_t capacity = 0;
+ 			RDD::BufferID driver_id;
+ 			uint64_t frame_used = 0;
+ 			uint32_t used_size = 0;
+@@ -1777,7 +1779,7 @@ private:
+ 	Error _tlas_validate_instances(const AccelerationStructure *p_tlas, Span<AccelerationStructureInstance> p_instances);
+ 	Error _tlas_batch_add(const TLASBuild &p_build);
+ 	Error _tlas_record_appended(const TLASBuild &p_build, RDG::RecordedAccelerationStructureBuild &r_build);
+-	Error _tlas_instance_staging(AccelerationStructure *p_tlas, uint32_t p_size, uint32_t &r_buffer_index, uint32_t &r_offset);
++	Error _tlas_instance_staging(AccelerationStructure *p_tlas, uint32_t p_size, uint32_t &r_buffer_index, uint32_t &r_offset, bool p_upload_only = false);
+ 	Error _tlas_write_keyed(AccelerationStructure *p_tlas, Span<AccelerationStructureInstance> p_instances, Span<uint32_t> p_changed, RDG::RecordedAccelerationStructureBuild &r_build, uint32_t p_extra = 0);
+ 	Error _tlas_write_instances(AccelerationStructure *p_tlas, RID p_tlas_id, Span<AccelerationStructureInstance> p_instances, LocalVector<RDG::ResourceTracker *> *r_blas_trackers, RDG::RecordedAccelerationStructureBuild &r_build, uint32_t p_extra = 0);
+ 
+diff --git a/servers/rendering/rendering_device_ptlas.cpp b/servers/rendering/rendering_device_ptlas.cpp
+index 02e440c3..431ae70b 100644
+--- a/servers/rendering/rendering_device_ptlas.cpp
++++ b/servers/rendering/rendering_device_ptlas.cpp
+@@ -565,13 +565,25 @@ Error RenderingDevice::_ptlas_write(AccelerationStructure *p_tlas, RID p_tlas_id
+ 	}
+ 	thread_local LocalVector<uint8_t> header;
+ 	header.resize(caps.header_size);
+-	driver->ptlas_encode_header(header.ptr(), staging.driver_id, base, write_count + p_gpu_count, base + updates_at, update_count, base + translations_at, translation_count);
++	driver->ptlas_encode_header(header.ptr(), staging.device_input, base, write_count + p_gpu_count, base + updates_at, update_count, base + translations_at, translation_count);
+ 	memcpy(staging.data_ptr + base + header_at, header.ptr(), caps.header_size);
+ 
++	// Upload only CPU ranges. The GPU fills the gap directly in the final input.
++	thread_local LocalVector<RDG::RecordedBufferCopy> copies;
++	copies.clear();
++	auto upload = [&](uint64_t p_at, uint64_t p_bytes) {
++		if (p_bytes) {
++			RDG::RecordedBufferCopy copy;
++			copy.source = staging.driver_id;
++			copy.region.src_offset = base + p_at;
++			copy.region.dst_offset = base + p_at;
++			copy.region.size = p_bytes;
++			copies.push_back(copy);
++		}
++	};
+ 	if (p_gpu_count > 0) {
+-		// After the commands that wrote them (any recorded before the batch), as TLASBuild::appended_records are.
+-		thread_local LocalVector<RDG::RecordedBufferCopy> copies;
+-		copies.clear();
++		upload(0, cpu_writes_bytes);
++		upload(updates_at, header_at + caps.header_size - updates_at);
+ 		RDG::RecordedBufferCopy copy;
+ 		copy.source = gpu_records->driver_id;
+ 		copy.region.src_offset = 0;
+@@ -580,10 +592,12 @@ Error RenderingDevice::_ptlas_write(AccelerationStructure *p_tlas, RID p_tlas_id
+ 		copies.push_back(copy);
+ 		draw_graph.add_full_barrier();
+ 		acceleration_structure_batch.copies_recorded = true;
+-		draw_graph.add_buffer_update_untracked(staging.driver_id, copies);
++	} else {
++		upload(0, header_at + caps.header_size);
+ 	}
++	draw_graph.add_buffer_update_untracked(staging.device_input, copies);
+ 
+-	r_build.instance_buffer = staging.driver_id;
++	r_build.instance_buffer = staging.device_input;
+ 	r_build.instance_offset = uint32_t(base + header_at);
+ 	r_build.instance_count = from_empty ? RDD::PTLAS_BUILD_FROM_EMPTY : 0;
+ 	st.built = true;
